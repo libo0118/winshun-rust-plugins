@@ -798,7 +798,7 @@ impl PanelRenderDigest {
             show_sources: s.show_sources_section,
             sources_count: s.sources.len(),
             hosts_count: s.hosts.len(),
-            agents_count: s.agent_tree.len(),
+            agents_count: flatten_agent_tree(&s.agent_tree).len(),
             today_out: s.today.output_tokens,
             today_in: s.today.input_tokens,
             today_reqs: s.today.requests,
@@ -1865,7 +1865,7 @@ pub mod win_render {
         let mut ry = rect.y + 35.0;
         if rows.is_empty() {
             frame.canvas.text(
-                "暂无今日活跃 Agent",
+                "暂无活跃 Agent",
                 Rect::new(rect.x + 12.0, ry, rect.w - 24.0, 26.0),
                 11.5,
                 false,

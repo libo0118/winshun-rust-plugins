@@ -27,6 +27,8 @@ const FALLBACK_WINDOW_MS: i64 = 30 * 60_000;
 const FALLBACK_COUNT: usize = 10;
 const RETENTION_MS: i64 = 30 * 60_000;
 const STALE_MS: i64 = 300_000;
+/// 上游 `SpeedEngine.AgentListWindowMs = 600_000`（10 分钟）：Agent 列表仅展示正在活跃或近 10 分钟有活动的会话及其父级祖先。
+pub const AGENT_LIST_WINDOW_MS: i64 = 10 * 60_000;
 const PEAK_COOLDOWN_MS: i64 = 60_000;
 /// 上游 `PerfFormula.cs` 常量（1000 基准，无上限，`MinSamples = 3`，`SampleSize = 20`，`ProvisionalBelow = 10`，`WindowMs = 30m`）。
 pub const PERF_SAMPLE_SIZE: usize = 20;
@@ -2351,14 +2353,17 @@ impl MetricsEngine {
             }
         }
 
-        // 合并当日统计、实时活跃节点与有实时速率的 Agent
-        let mut all_ids: HashSet<String> = self.agents_daily.keys().cloned().collect();
-        all_ids.extend(self.live_nodes.keys().cloned());
-        all_ids.extend(agent_live.keys().cloned());
+        // 1:1 对齐上游 `AgentList.Build`（METRICS 6.7）：
+        // 仅收录正在活跃（Generating / Tools / live > 0.05）或近 10 分钟内有活动的 Agent（`AGENT_LIST_WINDOW_MS`），
+        // 再沿 `parent_id` 向上回溯补齐其祖先节点以保留 Swarm 父子层级；今日汇总 `today` 仍统计全天全部会话。
+        let mut candidate_ids: HashSet<String> = self.agents_daily.keys().cloned().collect();
+        candidate_ids.extend(self.live_nodes.keys().cloned());
+        candidate_ids.extend(agent_live.keys().cloned());
 
-        for cid in all_ids {
-            let daily = self.agents_daily.get(&cid);
-            let live = self.live_nodes.get(&cid);
+        let mut kept_ids: HashSet<String> = HashSet::new();
+        for cid in &candidate_ids {
+            let daily = self.agents_daily.get(cid);
+            let live = self.live_nodes.get(cid);
 
             let eff_phase = live
                 .map(|l| l.effective_phase(now_ms))
@@ -2367,10 +2372,64 @@ impl MetricsEngine {
                 .map(|d| d.requests > 0 || d.output_tokens > 0)
                 .unwrap_or(false);
             let is_live = eff_phase != AgentPhase::Idle;
-            let recent_speed = agent_live.get(&cid).copied().unwrap_or(0.0);
+            let recent_speed = agent_live.get(cid).copied().unwrap_or(0.0);
             if !has_today && !is_live && recent_speed <= 0.0 {
                 continue;
             }
+
+            let live_last = live
+                .and_then(|l| l.last_line_ms)
+                .or_else(|| live.map(|l| l.last_active_ms).filter(|&t| t > 0));
+            let daily_last = daily.map(|d| d.last_active_ms).filter(|&t| t > 0);
+            let last_activity_ms = match (live_last, daily_last) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let is_recent = last_activity_ms
+                .is_some_and(|last| now_ms.saturating_sub(last) <= AGENT_LIST_WINDOW_MS);
+
+            if is_live || recent_speed > 0.05 || is_recent {
+                kept_ids.insert(cid.clone());
+            }
+        }
+
+        // 回溯父级祖先（带 64 层防环保护），确保活跃子代理保留在父会话树下
+        let seeds: Vec<String> = kept_ids.iter().cloned().collect();
+        for seed in seeds {
+            let mut cur = seed;
+            let mut depth = 0usize;
+            while depth < 64 {
+                depth += 1;
+                let parent = self
+                    .live_nodes
+                    .get(&cur)
+                    .and_then(|l| l.parent_id.as_deref())
+                    .or_else(|| self.agents_daily.get(&cur).and_then(|d| d.parent_id.as_deref()))
+                    .map(str::to_string);
+                let Some(pid) = parent else {
+                    break;
+                };
+                if pid == cur || kept_ids.contains(&pid) {
+                    break;
+                }
+                if !self.live_nodes.contains_key(&pid) && !self.agents_daily.contains_key(&pid) {
+                    break;
+                }
+                kept_ids.insert(pid.clone());
+                cur = pid;
+            }
+        }
+
+        for cid in kept_ids {
+            let daily = self.agents_daily.get(&cid);
+            let live = self.live_nodes.get(&cid);
+
+            let eff_phase = live
+                .map(|l| l.effective_phase(now_ms))
+                .unwrap_or(AgentPhase::Idle);
+            let recent_speed = agent_live.get(&cid).copied().unwrap_or(0.0);
 
             let out_toks = daily.map(|d| d.output_tokens).unwrap_or(0);
             let meas_out_toks = daily.map(|d| d.measured_output_tokens).unwrap_or(0);
@@ -2687,18 +2746,39 @@ fn assemble_subtree(
     Some(node)
 }
 
+fn subtree_live_tok_s(node: &LiveAgentNode) -> f64 {
+    node.live_tok_s
+        + node
+            .children
+            .iter()
+            .map(subtree_live_tok_s)
+            .sum::<f64>()
+}
+
+fn subtree_last_active_ms(node: &LiveAgentNode) -> i64 {
+    node.children
+        .iter()
+        .map(subtree_last_active_ms)
+        .fold(node.last_active_ms, i64::max)
+}
+
 fn sort_agent_nodes(nodes: &mut [LiveAgentNode]) {
     nodes.sort_by(|a, b| {
         b.subtree_is_generating()
             .cmp(&a.subtree_is_generating())
+            .then_with(|| {
+                subtree_live_tok_s(b)
+                    .partial_cmp(&subtree_live_tok_s(a))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .then_with(|| b.is_generating.cmp(&a.is_generating))
             .then_with(|| {
                 b.live_tok_s
                     .partial_cmp(&a.live_tok_s)
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
+            .then_with(|| subtree_last_active_ms(b).cmp(&subtree_last_active_ms(a)))
             .then_with(|| b.score.cmp(&a.score))
-            .then_with(|| b.last_active_ms.cmp(&a.last_active_ms))
             .then_with(|| a.id.cmp(&b.id))
     });
 }
@@ -4323,5 +4403,124 @@ mod tests {
         // After 100ms -> recomputes at t0 + 150
         let fresh = engine.snapshot_cached(t0 + 150);
         assert_eq!(fresh.now_ms, t0 + 150);
+    }
+
+    #[test]
+    fn agent_tree_filters_to_active_window_and_preserves_ancestors_and_today_totals() {
+        let mut engine = MetricsEngine::new(MetricsConfig {
+            chart_seconds: 60,
+            tz_offset_secs: 8 * 3600,
+            ..Default::default()
+        });
+        engine.register_source_meta("antigravity", "Antigravity", 0x38BDF8);
+        let now_ms = 1_798_448_000_000_i64;
+
+        // 1. 25 分钟前已结束的旧会话：应从 Agent 列表隐藏，但仍计入今日汇总
+        let old_idle = make_turn(
+            "antigravity",
+            "local",
+            "old-idle",
+            None,
+            Some("Old Finished Session"),
+            "r-old-1",
+            "gemini-4-neon",
+            5000,
+            now_ms - 25 * 60_000 - 10_000,
+            now_ms - 25 * 60_000 - 9_000,
+            now_ms - 25 * 60_000,
+        );
+
+        // 2. 4 分钟前刚结束的近期会话（<= 10m 窗口）：应保留展示
+        let recent_idle = make_turn(
+            "antigravity",
+            "local",
+            "recent-idle",
+            None,
+            Some("Recent Session"),
+            "r-rec-1",
+            "gemini-4-helium",
+            1000,
+            now_ms - 4 * 60_000 - 10_000,
+            now_ms - 4 * 60_000 - 9_000,
+            now_ms - 4 * 60_000,
+        );
+
+        // 3. 40 分钟前最后活动的父会话 + 30 分钟前结束的旧子代理 + 当前正在生成的活跃子代理
+        let stale_parent = make_turn(
+            "antigravity",
+            "linux-dev",
+            "stale-parent",
+            None,
+            Some("Swarm Coordinator"),
+            "r-par-1",
+            "gemini-4-neon",
+            2000,
+            now_ms - 40 * 60_000 - 10_000,
+            now_ms - 40 * 60_000 - 9_000,
+            now_ms - 40 * 60_000,
+        );
+        let stale_child = make_turn(
+            "antigravity",
+            "linux-dev",
+            "stale-child",
+            Some("stale-parent"),
+            Some("Finished Worker"),
+            "r-sc-1",
+            "gemini-4-helium",
+            1500,
+            now_ms - 30 * 60_000 - 10_000,
+            now_ms - 30 * 60_000 - 9_000,
+            now_ms - 30 * 60_000,
+        );
+        let active_child_node = LiveAgentNode {
+            id: "active-child".to_string(),
+            parent_id: Some("stale-parent".to_string()),
+            root_id: Some("stale-parent".to_string()),
+            source_id: "antigravity".to_string(),
+            host: "linux-dev".to_string(),
+            display_name: "Active Worker".to_string(),
+            role: Some("worker".to_string()),
+            model: "gemini-4-neon".to_string(),
+            effort: Some("high".to_string()),
+            phase: AgentPhase::Generating,
+            in_flight_start_ms: Some(now_ms - 3_000),
+            last_line_ms: Some(now_ms - 1_000),
+            is_generating: true,
+            generating_count: 1,
+            active_tools: 0,
+            active_tool_names: Vec::new(),
+            live_tok_s: 0.0,
+            avg_tok_s: 0.0,
+            today_output_tokens: 0,
+            today_input_tokens: 0,
+            today_cached_tokens: 0,
+            today_requests: 0,
+            today_tool_calls: 0,
+            today_tool_failures: 0,
+            score: 0,
+            perf_detail: None,
+            last_active_ms: now_ms - 1_000,
+            children: Vec::new(),
+        };
+
+        engine.ingest_batch(
+            "antigravity",
+            vec![old_idle, recent_idle, stale_parent, stale_child],
+            Vec::new(),
+            vec![active_child_node],
+            Vec::new(),
+            now_ms,
+        );
+
+        let snap = engine.snapshot(now_ms);
+        // 顶层仅剩 2 棵树：stale-parent（因有活跃子代理被回溯保留，排首位）+ recent-idle
+        assert_eq!(snap.agent_tree.len(), 2);
+        assert_eq!(snap.agent_tree[0].id, "stale-parent");
+        assert_eq!(snap.agent_tree[0].children.len(), 1);
+        assert_eq!(snap.agent_tree[0].children[0].id, "active-child");
+        assert_eq!(snap.agent_tree[1].id, "recent-idle");
+        // 旧会话 old-idle 与 stale-child 仍完整计入今日统计（5000 + 1000 + 2000 + 1500 = 9500）
+        assert_eq!(snap.today.output_tokens, 9500);
+        assert_eq!(snap.today.requests, 4);
     }
 }
