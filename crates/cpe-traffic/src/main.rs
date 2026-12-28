@@ -1073,6 +1073,7 @@ fn sync_capsule_now(capsule: &TaskbarCapsule, state: &SharedAppState) {
             ring_ratio: None,
             ring_rgb: None,
             highlight_bg_rgb: Some(0x34C759),
+            min_width_dip: 0.0,
         }
     } else if view.accent_rgb == Some(0xFF453A) {
         CapsuleState {
@@ -1084,6 +1085,7 @@ fn sync_capsule_now(capsule: &TaskbarCapsule, state: &SharedAppState) {
             ring_ratio: None,
             ring_rgb: None,
             highlight_bg_rgb: Some(0xFF453A),
+            min_width_dip: 0.0,
         }
     } else {
         CapsuleState {
@@ -1095,6 +1097,7 @@ fn sync_capsule_now(capsule: &TaskbarCapsule, state: &SharedAppState) {
             ring_ratio: None,
             ring_rgb: None,
             highlight_bg_rgb: None,
+            min_width_dip: 0.0,
         }
     };
     capsule.set_state(cs);

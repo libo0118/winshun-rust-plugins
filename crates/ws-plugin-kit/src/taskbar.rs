@@ -117,6 +117,8 @@ pub struct CapsuleState {
     pub ring_rgb: Option<u32>,
     /// Optional soft background tint (`0xRRGGBB`, e.g. active OTP highlight).
     pub highlight_bg_rgb: Option<u32>,
+    /// Optional minimum logical width in DIPs to stabilize capsule width across digit changes.
+    pub min_width_dip: f32,
 }
 
 /// Callbacks wired into [`TaskbarCapsule`].
@@ -472,7 +474,7 @@ impl CapsuleInner {
             if has_prev {
                 w += 5.0;
             }
-            w += self.ctx.measure_text_width(&st.text, 12.0, true).ceil();
+            w += self.ctx.measure_text_width(&st.text, 12.0, true).ceil() + 4.0;
             has_prev = true;
         }
         if let Some(ref sub) = st.sub_text {
@@ -480,10 +482,16 @@ impl CapsuleInner {
                 if has_prev {
                     w += 5.0;
                 }
-                w += self.ctx.measure_text_width(sub, 10.5, false).ceil();
+                w += self.ctx.measure_text_width(sub, 10.5, false).ceil() + 4.0;
             }
         }
-        w.clamp(36.0, 260.0)
+        w += 2.0;
+        let min_w = if st.min_width_dip.is_finite() {
+            st.min_width_dip.max(0.0)
+        } else {
+            0.0
+        };
+        w.max(min_w).clamp(36.0, 260.0)
     }
 
     fn ensure_attached_and_layout(self: &Rc<Self>, force_paint: bool) {
@@ -613,14 +621,15 @@ impl CapsuleInner {
             if !refreshed_obstacles.is_empty() {
                 *self.known_obstacles.borrow_mut() = refreshed_obstacles;
             }
-            // If enumeration was suppressed AND we found no obstacles yet, preserve our valid
-            // previous position instead of blindly jumping into a sibling's slot.
+            // If enumeration was suppressed AND we found no obstacles yet, freeze ONLY our
+            // right edge (`prev.0 + prev.2`) so we never jump right into an unseen sibling,
+            // while still allowing `phys_w` to grow leftward for wider text (zero truncation).
             let prev = self.last_rect.get();
             if obstacles.is_empty() && prev.2 > 0 && prev.3 > 0 {
-                if force_paint || dpi_changed {
-                    self.paint_capsule(prev.2, prev.3, dpi as f32);
+                let prev_right = prev.0 + prev.2;
+                if prev_right > left_limit && prev_right < right {
+                    right = prev_right;
                 }
-                return;
             }
         }
         obstacles.sort_by(|a, b| b.1.cmp(&a.1));
@@ -761,7 +770,55 @@ impl CapsuleInner {
                 theme.text_primary
             };
 
-            let mut cur_x = pill.x + 9.0;
+            let main_measured = if !state.text.is_empty() {
+                c.measure_text_width(&state.text, 12.0, true).ceil()
+            } else {
+                0.0
+            };
+            let sub_measured = state
+                .sub_text
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| c.measure_text_width(s, 10.5, false).ceil())
+                .unwrap_or(0.0);
+
+            // Compute natural content width to horizontally center inside min_width_dip capsules.
+            let mut content_w = 0.0_f32;
+            let mut count_prev = false;
+            if state.dot_rgb.is_some() {
+                content_w += 7.0;
+                count_prev = true;
+            }
+            if state.ring_ratio.is_some() {
+                if count_prev {
+                    content_w += 5.0;
+                }
+                content_w += 15.0;
+                count_prev = true;
+            } else if state.icon_glyph.is_some() {
+                if count_prev {
+                    content_w += 5.0;
+                }
+                content_w += 14.0;
+                count_prev = true;
+            }
+            if main_measured > 0.0 {
+                if count_prev {
+                    content_w += 5.0;
+                }
+                content_w += main_measured;
+                count_prev = true;
+            }
+            if sub_measured > 0.0 {
+                if count_prev {
+                    content_w += 5.0;
+                }
+                content_w += sub_measured;
+            }
+
+            let right_edge = pill.right() - 7.0;
+            let inner_avail = (right_edge - (pill.x + 9.0)).max(0.0);
+            let mut cur_x = pill.x + 9.0 + ((inner_avail - content_w) * 0.5).max(0.0);
             let cy = pill.y + pill.h * 0.5;
             let mut has_prev = false;
 
@@ -801,25 +858,21 @@ impl CapsuleInner {
                 has_prev = true;
             }
 
-            let right_edge = pill.right() - 8.0;
             if !state.text.is_empty() && cur_x < right_edge {
                 if has_prev {
                     cur_x += 5.0;
                 }
-                let sub_w = state
-                    .sub_text
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| c.measure_text_width(s, 10.5, false).ceil() + 5.0)
-                    .unwrap_or(0.0);
-                let avail_main = (right_edge - cur_x - sub_w).max(16.0);
-                let text_w = c
-                    .measure_text_width(&state.text, 12.0, true)
-                    .ceil()
-                    .min(avail_main);
+                let sub_reserve = if sub_measured > 0.0 {
+                    sub_measured + 5.0
+                } else {
+                    0.0
+                };
+                let avail_main = (right_edge - cur_x - sub_reserve).max(16.0);
+                let text_w = main_measured.min(avail_main);
+                let draw_w = (main_measured + 4.0).min(avail_main + 4.0);
                 c.text(
                     &state.text,
-                    Rect::new(cur_x, pill.y, text_w + 1.0, pill.h),
+                    Rect::new(cur_x, pill.y, draw_w, pill.h),
                     12.0,
                     true,
                     Align::Left,
@@ -831,7 +884,7 @@ impl CapsuleInner {
             if let Some(ref sub) = state.sub_text {
                 if !sub.is_empty() && cur_x + 6.0 < right_edge {
                     cur_x += 5.0;
-                    let sub_avail = (right_edge - cur_x).max(0.0);
+                    let sub_avail = (right_edge - cur_x + 3.0).max(0.0);
                     c.text(
                         sub,
                         Rect::new(cur_x, pill.y + 0.5, sub_avail, pill.h),

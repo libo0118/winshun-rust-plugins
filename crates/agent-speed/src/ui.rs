@@ -960,6 +960,7 @@ pub mod win_render {
             ring_ratio: Some(v.ring_ratio),
             ring_rgb: Some(v.ring_rgb),
             highlight_bg_rgb: v.highlight_bg_rgb,
+            min_width_dip: 102.0,
         }
     }
 
