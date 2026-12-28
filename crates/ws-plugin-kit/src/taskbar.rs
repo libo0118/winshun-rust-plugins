@@ -144,6 +144,7 @@ struct CapsuleInner {
     capsule_hwnd: Cell<HWND>,
     tray_hwnd: Cell<HWND>,
     taskbar_created_msg: u32,
+    relayout_msg: u32,
     ctx: Rc<D2dContext>,
     dc_canvas: RefCell<DcCanvas>,
     theme: Cell<Theme>,
@@ -152,6 +153,8 @@ struct CapsuleInner {
     hover: Cell<bool>,
     tracking_mouse: Cell<bool>,
     last_rect: Cell<(i32, i32, i32, i32)>, // (x, y, w, h) in Shell_TrayWnd client coords
+    known_obstacles: RefCell<Vec<(HWND, String)>>,
+    known_siblings: RefCell<Vec<(HWND, String)>>,
     state: RefCell<CapsuleState>,
     callbacks: RefCell<TaskbarCallbacks>,
     queue: Arc<Mutex<VecDeque<Box<dyn FnOnce() + Send>>>>,
@@ -182,6 +185,7 @@ impl TaskbarCapsule {
         let dc_canvas = DcCanvas::new(&ctx)?;
         let theme = Theme::current_system();
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        let relayout_msg = unsafe { RegisterWindowMessageW(w!("WinShun.TaskbarWidget.Relayout")) };
         let queue = Arc::new(Mutex::new(VecDeque::new()));
 
         let inner = Rc::new(CapsuleInner {
@@ -192,6 +196,7 @@ impl TaskbarCapsule {
             capsule_hwnd: Cell::new(HWND::default()),
             tray_hwnd: Cell::new(HWND::default()),
             taskbar_created_msg,
+            relayout_msg,
             ctx,
             dc_canvas: RefCell::new(dc_canvas),
             theme: Cell::new(theme),
@@ -200,6 +205,8 @@ impl TaskbarCapsule {
             hover: Cell::new(false),
             tracking_mouse: Cell::new(false),
             last_rect: Cell::new((-1, -1, 0, 0)),
+            known_obstacles: RefCell::new(Vec::new()),
+            known_siblings: RefCell::new(Vec::new()),
             state: RefCell::new(CapsuleState::default()),
             callbacks: RefCell::new(callbacks),
             queue,
@@ -250,6 +257,10 @@ impl TaskbarCapsule {
                 }
             }
             self.inner.last_rect.set((-1, -1, 0, 0));
+            let tray = self.inner.tray_hwnd.get();
+            if !tray.is_invalid() {
+                self.inner.notify_left_siblings(tray);
+            }
         } else {
             self.inner.ensure_attached_and_layout(true);
         }
@@ -522,17 +533,76 @@ impl CapsuleInner {
             }
         }
 
-        // Collect right-side sibling obstacles (AgentSpeed + lexicographically greater WinShun widgets)
+        // Collect right-side sibling obstacles (AgentSpeed + lexicographically greater WinShun widgets).
+        // On Win11 26H2, opening Quick Settings (Win+A) causes `GetWindow(tray, GW_CHILD)` to return
+        // NULL, while `FindWindowExW(tray, None, class_name, None)` still succeeds. We detect
+        // suppressed enumeration (`!saw_self`) and fall back to probing cached obstacles via
+        // `FindWindowExW` (and never blindly jump if enumeration failed with zero known obstacles).
         let mut obstacles: Vec<(i32, i32)> = Vec::new();
+        let mut fresh_obstacles: Vec<(HWND, String)> = Vec::new();
+        let mut fresh_siblings: Vec<(HWND, String)> = Vec::new();
+        let mut saw_self = false;
         let mut child = unsafe { GetWindow(tray, GW_CHILD) }.ok();
         let mut name_buf = [0u16; 128];
         while let Some(c) = child {
-            if c != hwnd && unsafe { IsWindowVisible(c).as_bool() } {
+            if c == hwnd {
+                saw_self = true;
+            } else {
                 let len = unsafe { GetClassNameW(c, &mut name_buf) } as usize;
                 if len > 0 {
                     let cls = String::from_utf16_lossy(&name_buf[..len]);
+                    if cls.starts_with("WinShun.TaskbarWidget.") {
+                        fresh_siblings.push((c, cls.clone()));
+                    }
                     if is_obstacle_class(&cls, &self.class_name) {
-                        if let Some(cr) = child_rect_in_tray(tray, c) {
+                        fresh_obstacles.push((c, cls));
+                        if unsafe { IsWindowVisible(c).as_bool() } {
+                            if let Some(cr) = child_rect_in_tray(tray, c) {
+                                if cr.right > cr.left {
+                                    obstacles.push((cr.left, cr.right));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            child = unsafe { GetWindow(c, GW_HWNDNEXT) }.ok();
+        }
+
+        if saw_self {
+            *self.known_obstacles.borrow_mut() = fresh_obstacles;
+            *self.known_siblings.borrow_mut() = fresh_siblings;
+        } else {
+            // Child enumeration suppressed (e.g. Win11 Quick Settings flyout open):
+            // query live rects of cached obstacles via `FindWindowExW` (plus AgentSpeed).
+            let mut probe_list = self.known_obstacles.borrow().clone();
+            if !probe_list
+                .iter()
+                .any(|(_, cls)| cls == "AgentSpeed.TaskbarWidget")
+            {
+                probe_list.push((HWND::default(), "AgentSpeed.TaskbarWidget".to_string()));
+            }
+            let mut refreshed_obstacles: Vec<(HWND, String)> = Vec::new();
+            for (cached_hwnd, cls) in probe_list {
+                let cls_w = HSTRING::from(&cls);
+                let live = unsafe {
+                    FindWindowExW(Some(tray), None, PCWSTR(cls_w.as_ptr()), None)
+                }
+                .ok()
+                .filter(|h| !h.is_invalid())
+                .or_else(|| {
+                    if !cached_hwnd.is_invalid()
+                        && unsafe { IsWindow(Some(cached_hwnd)).as_bool() }
+                    {
+                        Some(cached_hwnd)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(obs_hwnd) = live {
+                    refreshed_obstacles.push((obs_hwnd, cls));
+                    if unsafe { IsWindowVisible(obs_hwnd).as_bool() } {
+                        if let Some(cr) = child_rect_in_tray(tray, obs_hwnd) {
                             if cr.right > cr.left {
                                 obstacles.push((cr.left, cr.right));
                             }
@@ -540,7 +610,18 @@ impl CapsuleInner {
                     }
                 }
             }
-            child = unsafe { GetWindow(c, GW_HWNDNEXT) }.ok();
+            if !refreshed_obstacles.is_empty() {
+                *self.known_obstacles.borrow_mut() = refreshed_obstacles;
+            }
+            // If enumeration was suppressed AND we found no obstacles yet, preserve our valid
+            // previous position instead of blindly jumping into a sibling's slot.
+            let prev = self.last_rect.get();
+            if obstacles.is_empty() && prev.2 > 0 && prev.3 > 0 {
+                if force_paint || dpi_changed {
+                    self.paint_capsule(prev.2, prev.3, dpi as f32);
+                }
+                return;
+            }
         }
         obstacles.sort_by(|a, b| b.1.cmp(&a.1));
 
@@ -586,7 +667,7 @@ impl CapsuleInner {
                     SWP_NOACTIVATE,
                 );
             }
-        } else if xaml_bridge_above(hwnd) {
+        } else if saw_self && xaml_bridge_above(hwnd) {
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
@@ -605,8 +686,41 @@ impl CapsuleInner {
             }
         }
 
+        if moved_or_resized {
+            self.notify_left_siblings(tray);
+        }
+
         if force_paint || moved_or_resized || dpi_changed {
             self.paint_capsule(phys_w, tray_h, dpi as f32);
+        }
+    }
+
+    /// Asynchronously notify strictly left-side siblings (`cls < self.class_name`) so they
+    /// reposition within `<1ms` when our width/position/visibility changes (acyclic DAG order).
+    fn notify_left_siblings(&self, tray: HWND) {
+        if self.relayout_msg == 0 {
+            return;
+        }
+        let siblings = self.known_siblings.borrow().clone();
+        for (cached_hwnd, cls) in siblings {
+            if cls.as_str() >= self.class_name.as_str() {
+                continue;
+            }
+            let target = if !cached_hwnd.is_invalid()
+                && unsafe { IsWindow(Some(cached_hwnd)).as_bool() }
+            {
+                Some(cached_hwnd)
+            } else {
+                let cls_w = HSTRING::from(&cls);
+                unsafe { FindWindowExW(Some(tray), None, PCWSTR(cls_w.as_ptr()), None) }
+                    .ok()
+                    .filter(|h| !h.is_invalid())
+            };
+            if let Some(sib_hwnd) = target {
+                unsafe {
+                    let _ = PostMessageW(Some(sib_hwnd), self.relayout_msg, WPARAM(0), LPARAM(0));
+                }
+            }
         }
     }
 
@@ -867,6 +981,8 @@ unsafe extern "system" fn host_wnd_proc(
         inner.tray_hwnd.set(HWND::default());
         inner.capsule_hwnd.set(HWND::default());
         inner.last_rect.set((-1, -1, 0, 0));
+        inner.known_obstacles.borrow_mut().clear();
+        inner.known_siblings.borrow_mut().clear();
         inner.ensure_attached_and_layout(true);
         return LRESULT(0);
     }
@@ -919,6 +1035,13 @@ unsafe extern "system" fn capsule_wnd_proc(
     let Some(inner) = inner_from_hwnd(hwnd) else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
+
+    if inner.relayout_msg != 0 && msg == inner.relayout_msg {
+        if inner.visible.get() {
+            inner.ensure_attached_and_layout(false);
+        }
+        return LRESULT(0);
+    }
 
     match msg {
         WM_SETCURSOR => {
