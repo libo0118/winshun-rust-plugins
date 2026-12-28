@@ -31,8 +31,10 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, ClientToScreen, EndPaint, GetMonitorInfoW, InvalidateRect,
-    MonitorFromPoint, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
+    BeginPaint, BitBlt, ClientToScreen, EndPaint, EnumDisplaySettingsW, GetDC, GetMonitorInfoW,
+    InvalidateRect, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ReleaseDC, DEVMODEW,
+    ENUM_CURRENT_SETTINGS, HDC, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
@@ -53,6 +55,83 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::d2d::{rgba, with_alpha, Canvas, D2dContext, DcCanvas, Rect, Theme};
 use crate::rpc::log_stderr;
+
+/// Query the current display refresh rate (Hz) of the monitor hosting `hwnd`.
+///
+/// Falls back to `60` if the display frequency cannot be queried or is out of `[24, 480]`.
+pub fn monitor_refresh_hz(hwnd: HWND) -> u32 {
+    if hwnd.is_invalid() {
+        return 60;
+    }
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if mon.is_invalid() {
+            return 60;
+        }
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(mon, &mut mi.monitorInfo as *mut MONITORINFO).as_bool() {
+            return 60;
+        }
+        let mut dm = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if EnumDisplaySettingsW(
+            PCWSTR(mi.szDevice.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut dm,
+        )
+        .as_bool()
+            && (24..=480).contains(&dm.dmDisplayFrequency)
+        {
+            return dm.dmDisplayFrequency;
+        }
+    }
+    60
+}
+
+/// Compute smooth adaptive animation FPS from `monitor_hz` (aligned with upstream `HeroStage.cs`
+/// integer-divisor cadence: `60->60`, `120->120`, `144->72`, `165->82`, `240->120`, clamped to
+/// `[60, 120]`, invalid values fallback to `60`).
+pub fn adaptive_anim_fps(monitor_hz: u32) -> u32 {
+    if !(24..=1000).contains(&monitor_hz) {
+        return 60;
+    }
+    if monitor_hz <= 120 {
+        return monitor_hz.max(60);
+    }
+    let div = monitor_hz.div_ceil(120).max(2);
+    (monitor_hz / div).clamp(60, 120)
+}
+
+/// RAII guard for `GetDC` / `ReleaseDC` so partial `BitBlt` never leaks window DCs.
+struct WindowDcGuard {
+    hwnd: HWND,
+    hdc: HDC,
+}
+
+impl WindowDcGuard {
+    fn acquire(hwnd: HWND) -> Option<Self> {
+        let hdc = unsafe { GetDC(Some(hwnd)) };
+        if hdc.is_invalid() {
+            None
+        } else {
+            Some(Self { hwnd, hdc })
+        }
+    }
+}
+
+impl Drop for WindowDcGuard {
+    fn drop(&mut self) {
+        if !self.hdc.is_invalid() {
+            unsafe {
+                let _ = ReleaseDC(Some(self.hwnd), self.hdc);
+            }
+            self.hdc = HDC::default();
+        }
+    }
+}
 
 /// Caller-defined hit-test action identifier.
 pub type ActionId = u32;
@@ -142,7 +221,9 @@ struct PopupInner {
     tracking_mouse: Cell<bool>,
     hits: RefCell<Vec<(Rect, ActionId)>>,
     dc_canvas: RefCell<Option<DcCanvas>>,
+    has_full_frame: Cell<bool>,
     callbacks: RefCell<PopupCallbacks>,
+    on_paint_region: RefCell<Option<Box<dyn FnMut(&mut PopupFrame<'_>, Rect)>>>,
     on_hover_change: RefCell<Option<Box<dyn Fn(Option<ActionId>, i32)>>>,
     resizing_for_content: Cell<bool>,
     in_position: Cell<bool>,
@@ -203,7 +284,9 @@ impl PopupWindow {
             tracking_mouse: Cell::new(false),
             hits: RefCell::new(Vec::new()),
             dc_canvas: RefCell::new(None),
+            has_full_frame: Cell::new(false),
             callbacks: RefCell::new(callbacks),
+            on_paint_region: RefCell::new(None),
             on_hover_change: RefCell::new(None),
             resizing_for_content: Cell::new(false),
             in_position: Cell::new(false),
@@ -218,6 +301,50 @@ impl PopupWindow {
     /// (`(None, 0)`), keeping [`PopupCallbacks`] 100% backwards-compatible.
     pub fn set_on_hover_change(&self, cb: Option<Box<dyn Fn(Option<ActionId>, i32)>>) {
         *self.inner.on_hover_change.borrow_mut() = cb;
+    }
+
+    /// Register an optional partial dirty-region painter `(frame, exact_clip_dip)` used by
+    /// [`repaint_region`](Self::repaint_region) for zero-allocation high-FPS Hero animation updates.
+    pub fn set_on_paint_region(&self, cb: Option<Box<dyn FnMut(&mut PopupFrame<'_>, Rect)>>) {
+        *self.inner.on_paint_region.borrow_mut() = cb;
+    }
+
+    /// Query the current display refresh rate (Hz) of the monitor hosting this popup.
+    pub fn monitor_refresh_hz(&self) -> u32 {
+        monitor_refresh_hz(self.inner.hwnd.get())
+    }
+
+    /// Compute the recommended smooth animation FPS (`60..=120`) for this popup's monitor.
+    pub fn adaptive_anim_fps(&self) -> u32 {
+        adaptive_anim_fps(self.monitor_refresh_hz())
+    }
+
+    /// Current vertical scroll offset in logical DIPs.
+    pub fn scroll_y(&self) -> f32 {
+        self.inner.scroll_y.get()
+    }
+
+    /// Current visible viewport `(width_dip, height_dip)`.
+    pub fn viewport_size(&self) -> (f32, f32) {
+        (
+            self.inner.logical_width.get(),
+            self.inner.viewport_height.get(),
+        )
+    }
+
+    /// Immediately repaint and `BitBlt` ONLY `clip_dip` inside the persistent 32-bit DIB
+    /// without clearing or redrawing pixels outside `clip_dip` (`+0 MB` memory, zero flicker).
+    ///
+    /// Returns `true` if the partial repaint succeeded; returns `false` if skipped (hidden or
+    /// empty rect) or if it fell back to a full [`invalidate`](Self::invalidate) (e.g. before
+    /// the first full frame or when no partial painter is registered).
+    pub fn repaint_region(&self, clip_dip: Rect) -> bool {
+        self.inner.repaint_region(clip_dip)
+    }
+
+    /// Convenience alias for [`repaint_region`](Self::repaint_region).
+    pub fn invalidate_region(&self, clip_dip: Rect) -> bool {
+        self.inner.repaint_region(clip_dip)
     }
 
     /// Current screen-space bounding rectangle of this popup window, if valid.
@@ -251,6 +378,7 @@ impl PopupWindow {
     /// Update light/dark theme (syncs `DWMWA_USE_IMMERSIVE_DARK_MODE` and repaints if open).
     pub fn set_theme(&self, theme: Theme) {
         self.inner.theme.set(theme);
+        self.inner.has_full_frame.set(false);
         self.inner.apply_dwm_theme();
         if self.inner.visible.get() {
             self.invalidate();
@@ -388,6 +516,7 @@ impl Drop for PopupInner {
 impl PopupInner {
     fn destroy_window(&self) {
         self.visible.set(false);
+        self.has_full_frame.set(false);
         *self.dc_canvas.borrow_mut() = None;
         let hwnd = self.hwnd.replace(HWND::default());
         if !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)).as_bool() } {
@@ -717,6 +846,7 @@ impl PopupInner {
             }
         }
         // Release backing DIB surface while closed so idle memory stays minimal
+        self.has_full_frame.set(false);
         *self.dc_canvas.borrow_mut() = None;
         if prev_hover.is_some() {
             self.notify_hover_change(None, 0);
@@ -726,6 +856,130 @@ impl PopupInner {
                 if let Some(ref mut cb) = cbs.on_close {
                     cb();
                 }
+            }
+        }
+    }
+
+    fn repaint_region(&self, clip_dip: Rect) -> bool {
+        if !self.visible.get() || clip_dip.w <= 0.5 || clip_dip.h <= 0.5 {
+            return false;
+        }
+        let hwnd = self.hwnd.get();
+        if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            return false;
+        }
+        if !self.has_full_frame.get() {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return false;
+        }
+        let Ok(mut region_cb_slot) = self.on_paint_region.try_borrow_mut() else {
+            return false;
+        };
+        let Some(ref mut region_cb) = *region_cb_slot else {
+            drop(region_cb_slot);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return false;
+        };
+
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+            return false;
+        }
+        let phys_w = (rc.right - rc.left).max(1);
+        let phys_h = (rc.bottom - rc.top).max(1);
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+        if self.dpi.get() != dpi {
+            drop(region_cb_slot);
+            self.dpi.set(dpi);
+            self.has_full_frame.set(false);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return false;
+        }
+        let scale = dpi as f32 / 96.0;
+        let dip_w = phys_w as f32 / scale;
+        let dip_h = phys_h as f32 / scale;
+        let theme = self.theme.get();
+        let acrylic = self.acrylic_supported.get();
+
+        let Ok(mut dc_slot) = self.dc_canvas.try_borrow_mut() else {
+            return false;
+        };
+        let Some(ref mut dc) = *dc_slot else {
+            drop(dc_slot);
+            drop(region_cb_slot);
+            self.has_full_frame.set(false);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return false;
+        };
+
+        let mut scratch_hits: Vec<(Rect, ActionId)> = Vec::new();
+        let scroll_y = self.scroll_y.get();
+        let hover_action = self.hover_action.get();
+        match dc.render_region(&self.ctx, phys_w, phys_h, dpi as f32, clip_dip, |canvas, exact_clip| {
+            // Paint background inside the already-zeroed dirty rect (zero double-blending)
+            if acrylic {
+                canvas.fill_rect(exact_clip, theme.surface_tint);
+            } else {
+                canvas.fill_rect(exact_clip, theme.surface_fallback);
+            }
+            let mut frame = PopupFrame {
+                canvas,
+                theme,
+                width: dip_w,
+                viewport_height: dip_h,
+                scroll_y,
+                hover_action,
+                hits: &mut scratch_hits,
+            };
+            (region_cb)(&mut frame, exact_clip);
+            // Re-stroke hairline window border inside clip so top rounded corners stay seamless
+            canvas.stroke_round_rect(
+                Rect::new(0.5, 0.5, (dip_w - 1.0).max(1.0), (dip_h - 1.0).max(1.0)),
+                8.0,
+                theme.window_border,
+                1.0,
+            );
+        }) {
+            Ok(Some(((), px_rect))) => {
+                if let Some(guard) = WindowDcGuard::acquire(hwnd) {
+                    if let Err(e) = dc.blit_region(guard.hdc, px_rect) {
+                        log_stderr(&format!(
+                            "[ws-plugin-kit/popup] partial BitBlt failed: 0x{:08X} ({e})",
+                            e.code().0 as u32
+                        ));
+                        return false;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            Ok(None) => {
+                // Surface size mismatch (just resized) -> schedule full paint
+                drop(dc_slot);
+                drop(region_cb_slot);
+                self.has_full_frame.set(false);
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                false
+            }
+            Err(e) => {
+                log_stderr(&format!(
+                    "[ws-plugin-kit/popup] DcCanvas::render_region failed: 0x{:08X} ({e})",
+                    e.code().0 as u32
+                ));
+                *dc_slot = None;
+                self.has_full_frame.set(false);
+                false
             }
         }
     }
@@ -817,6 +1071,8 @@ impl PopupInner {
                                 "[ws-plugin-kit/popup] BitBlt failed: 0x{:08X} ({e})",
                                 e.code().0 as u32
                             ));
+                        } else {
+                            self.has_full_frame.set(true);
                         }
                     }
                     Err(e) => {
@@ -825,6 +1081,7 @@ impl PopupInner {
                             e.code().0 as u32
                         ));
                         *dc_slot = None;
+                        self.has_full_frame.set(false);
                     }
                 }
             }
@@ -1015,10 +1272,28 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            inner.has_full_frame.set(false);
             *inner.dc_canvas.borrow_mut() = None;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::adaptive_anim_fps;
+
+    #[test]
+    fn adaptive_anim_fps_divides_high_refresh_monitors_cleanly() {
+        assert_eq!(adaptive_anim_fps(0), 60);
+        assert_eq!(adaptive_anim_fps(60), 60);
+        assert_eq!(adaptive_anim_fps(75), 75);
+        assert_eq!(adaptive_anim_fps(120), 120);
+        assert_eq!(adaptive_anim_fps(144), 72);
+        assert_eq!(adaptive_anim_fps(165), 82);
+        assert_eq!(adaptive_anim_fps(240), 120);
+        assert_eq!(adaptive_anim_fps(360), 120);
     }
 }

@@ -14,6 +14,8 @@
 mod ui;
 
 use std::path::PathBuf;
+#[cfg(windows)]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -100,6 +102,9 @@ struct SharedApp {
     anim_settling: AtomicBool,
     #[cfg(windows)]
     capsule_animating: AtomicBool,
+    /// 自适应显示器刷新率的弹窗 Hero 动画帧率（`60..=120`，每次开窗自动查询刷新）
+    #[cfg(windows)]
+    anim_fps: AtomicU32,
     shutdown: Arc<AtomicBool>,
     /// 采集器事件唤醒条件变量（文件变更 / 强制刷新 / 设置热更新 / 退出时零延迟唤醒）
     collector_gate: (Mutex<bool>, Condvar),
@@ -138,6 +143,8 @@ impl SharedApp {
             anim_settling: AtomicBool::new(false),
             #[cfg(windows)]
             capsule_animating: AtomicBool::new(false),
+            #[cfg(windows)]
+            anim_fps: AtomicU32::new(60),
             shutdown: Arc::new(AtomicBool::new(false)),
             collector_gate: (Mutex::new(false), Condvar::new()),
             anim_gate: (Mutex::new(false), Condvar::new()),
@@ -1112,6 +1119,17 @@ mod win_app {
         .map_err(|e| format!("PopupWindow::new: {e}"))?;
         *popup_holder.borrow_mut() = Some(popup.clone());
 
+        // 注册 Hero 局部脏区重绘回调（纯软件零额外位图，下半截静态区零重绘）
+        {
+            let shared_hero = Arc::clone(&shared);
+            let ui_hero = Rc::clone(&ui_state);
+            popup.set_on_paint_region(Some(Box::new(move |frame, clip| {
+                let snap = shared_hero.current_snapshot();
+                let mut st = ui_hero.borrow_mut();
+                win_render::paint_hero_region(frame, &snap, &mut st, clip);
+            })));
+        }
+
         // 绑定主面板 Agent 行悬停监听 -> 左侧非抢焦点弹出「性能详情悬浮卡」
         {
             let popup_hover_owner = popup.clone();
@@ -1167,6 +1185,10 @@ mod win_app {
                 let was_visible = popup_click.is_visible();
                 popup_click.toggle_anchored(anchor_rect, PANEL_WIDTH, PANEL_INITIAL_HEIGHT);
                 let now_visible = popup_click.is_visible();
+                if now_visible {
+                    let fps = popup_click.adaptive_anim_fps().clamp(60, 120);
+                    shared_click.anim_fps.store(fps, Ordering::SeqCst);
+                }
                 shared_click.panel_open.store(now_visible, Ordering::SeqCst);
                 shared_click.notify_anim();
                 if !was_visible && now_visible {
@@ -1181,6 +1203,8 @@ mod win_app {
                     } else {
                         popup_rclick.show_near_cursor(PANEL_WIDTH, PANEL_INITIAL_HEIGHT);
                     }
+                    let fps = popup_rclick.adaptive_anim_fps().clamp(60, 120);
+                    shared_rclick.anim_fps.store(fps, Ordering::SeqCst);
                     shared_rclick.panel_open.store(true, Ordering::SeqCst);
                     shared_rclick.notify_anim();
                 } else {
@@ -1252,6 +1276,8 @@ mod win_app {
                                 } else {
                                     popup_d.show_near_cursor(PANEL_WIDTH, PANEL_INITIAL_HEIGHT);
                                 }
+                                let fps = popup_d.adaptive_anim_fps().clamp(60, 120);
+                                shared_d.anim_fps.store(fps, Ordering::SeqCst);
                                 shared_d.panel_open.store(true, Ordering::SeqCst);
                                 shared_d.notify_anim();
                                 shared_d.request_immediate_poll();
@@ -1273,26 +1299,35 @@ mod win_app {
                             .store(still_anim, Ordering::SeqCst);
                     }
                 }
+                let mut hero_clip: Option<ws_plugin_kit::d2d::Rect> = None;
                 if got_anim_tick && popup_d.is_visible() {
-                    let snap = shared_d.current_snapshot();
-                    let target_speed = snap.estimated_live_tok_s.max(snap.live_tok_s);
-                    let mut st = ui_d.borrow_mut();
-                    let active = crate::ui::should_animate(&snap);
-                    let settling = st.is_settling(target_speed);
-                    if active || settling {
-                        st.tick_now(target_speed, snap.redline_output);
-                        let still_settling = st.is_settling(target_speed);
-                        shared_d
-                            .anim_settling
-                            .store(still_settling, Ordering::SeqCst);
-                        need_invalidate = true;
-                    } else {
-                        shared_d.anim_settling.store(false, Ordering::SeqCst);
-                        st.reset_anim_clock();
+                    let (vw, _) = popup_d.viewport_size();
+                    let visible_hero = win_render::hero_dirty_rect(vw, popup_d.scroll_y());
+                    if visible_hero.is_some() || need_invalidate {
+                        let snap = shared_d.current_snapshot();
+                        let target_speed = snap.estimated_live_tok_s.max(snap.live_tok_s);
+                        let mut st = ui_d.borrow_mut();
+                        let active = crate::ui::should_animate(&snap);
+                        let settling = st.is_settling(target_speed);
+                        if active || settling {
+                            st.tick_now(target_speed, snap.redline_output);
+                            let still_settling = st.is_settling(target_speed);
+                            shared_d
+                                .anim_settling
+                                .store(still_settling, Ordering::SeqCst);
+                            hero_clip = visible_hero;
+                        } else {
+                            shared_d.anim_settling.store(false, Ordering::SeqCst);
+                            st.reset_anim_clock();
+                        }
                     }
                 }
-                if popup_d.is_visible() && need_invalidate {
-                    popup_d.invalidate();
+                if popup_d.is_visible() {
+                    if need_invalidate {
+                        popup_d.invalidate();
+                    } else if let Some(clip) = hero_clip {
+                        let _ = popup_d.repaint_region(clip);
+                    }
                 }
                 if data_updated && hover_d.is_visible() {
                     hover_d.invalidate();
@@ -1485,8 +1520,8 @@ mod win_app {
     }
 
     /// 零后台耗电自适应动画调度器：
-    /// - 弹窗打开且活跃/过渡：16ms（~60 FPS）驱动 Hero 立体表盘与 `HeroRig` 骨骼；
-    /// - 仅任务栏弧线滑行过渡：33ms（~30 FPS）约 300ms 收敛后立刻停表；
+    /// - 弹窗打开且活跃/过渡：按显示器刷新率自适应 `60–120 FPS` 仅重绘顶部 Hero 局部脏区；
+    /// - 仅任务栏弧线滑行过渡：`20 FPS`（`50ms`）收敛后立刻停表；
     /// - 面板关闭且任务栏已收敛：阻塞在 `Condvar::wait`，彻底零唤醒、零 CPU 占用。
     fn anim_loop(shared: Arc<SharedApp>) {
         let (lock, cv) = &shared.anim_gate;
@@ -1514,7 +1549,8 @@ mod win_app {
             }
 
             let step = if panel_running(&shared) {
-                Duration::from_millis(16)
+                let fps = shared.anim_fps.load(Ordering::Relaxed).clamp(60, 120) as u64;
+                Duration::from_micros((1_000_000 / fps).max(8_000))
             } else {
                 Duration::from_millis(50)
             };

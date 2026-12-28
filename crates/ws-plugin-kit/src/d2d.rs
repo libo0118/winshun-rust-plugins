@@ -22,8 +22,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Geometry, ID2D1Layer,
-    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_FLAT,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_FLAT,
     D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
@@ -44,9 +44,9 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-    HBITMAP, HDC, HGDIOBJ,
+    HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -527,6 +527,31 @@ impl DibSurface {
         }
     }
 
+    /// Zero only the clamped physical pixel rectangle `px_rect` in the top-down 32-bit DIB,
+    /// leaving all pixels outside `px_rect` untouched (zero ghosting + zero lower-half redraw).
+    pub fn clear_pixels_rect(&mut self, px_rect: RECT) {
+        if self.bits.is_null() || self.width <= 0 || self.height <= 0 {
+            return;
+        }
+        let l = px_rect.left.clamp(0, self.width);
+        let t = px_rect.top.clamp(0, self.height);
+        let r = px_rect.right.clamp(0, self.width);
+        let b = px_rect.bottom.clamp(0, self.height);
+        if r <= l || b <= t {
+            return;
+        }
+        let stride = (self.width as usize) * 4;
+        let row_bytes = ((r - l) as usize) * 4;
+        let x_off = (l as usize) * 4;
+        unsafe {
+            let _ = GdiFlush();
+            for y in t..b {
+                let row_ptr = self.bits.add((y as usize) * stride + x_off);
+                std::ptr::write_bytes(row_ptr, 0, row_bytes);
+            }
+        }
+    }
+
     /// Commit this premultiplied BGRA surface to a `WS_EX_LAYERED` window via `UpdateLayeredWindow`.
     ///
     /// Pass `pos: Some((x, y))` to move & commit atomically, or `None` to keep current position.
@@ -946,6 +971,20 @@ impl<'a> Canvas<'a> {
 
     /// Pop the most recent clip rectangle.
     pub fn pop_clip(&self) {
+        unsafe { self.rt.PopAxisAlignedClip() };
+    }
+
+    /// Push a pixel-snapped aliased clip rectangle for partial dirty-region updates
+    /// (must be paired with [`end_draw_clip`](Self::end_draw_clip)).
+    pub fn begin_draw_clip(&self, clip_dip: Rect) {
+        unsafe {
+            self.rt
+                .PushAxisAlignedClip(&clip_dip.to_d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+    }
+
+    /// Pop the partial dirty-region clip pushed by [`begin_draw_clip`](Self::begin_draw_clip).
+    pub fn end_draw_clip(&self) {
         unsafe { self.rt.PopAxisAlignedClip() };
     }
 
@@ -2938,6 +2977,115 @@ impl DcCanvas {
             self.rt.EndDraw(None, None)?;
         }
         Ok(out)
+    }
+
+    /// Partially re-render ONLY `clip_dip` into the existing persistent 32-bit DIB surface
+    /// without clearing or touching pixels outside the dirty region (`+0 MB` memory).
+    ///
+    /// Returns `Ok(Some((result, dirty_px_rect)))` when the surface already matches `(phys_w, phys_h)`
+    /// and the clipped pixel rect is non-empty, or `Ok(None)` if a full render is required first.
+    pub fn render_region<R>(
+        &mut self,
+        ctx: &D2dContext,
+        phys_w: i32,
+        phys_h: i32,
+        dpi: f32,
+        clip_dip: Rect,
+        draw: impl FnOnce(&Canvas<'_>, Rect) -> R,
+    ) -> Result<Option<(R, RECT)>> {
+        let w = phys_w.max(1);
+        let h = phys_h.max(1);
+        if self.surface.width() != w || self.surface.height() != h {
+            return Ok(None);
+        }
+        let dpi = dpi.max(96.0);
+        let scale = dpi / 96.0;
+        let px_l = (clip_dip.x * scale).floor().clamp(0.0, w as f32) as i32;
+        let px_t = (clip_dip.y * scale).floor().clamp(0.0, h as f32) as i32;
+        let px_r = ((clip_dip.x + clip_dip.w) * scale)
+            .ceil()
+            .clamp(0.0, w as f32) as i32;
+        let px_b = ((clip_dip.y + clip_dip.h) * scale)
+            .ceil()
+            .clamp(0.0, h as f32) as i32;
+        if px_r <= px_l || px_b <= px_t {
+            return Ok(None);
+        }
+
+        let px_rect = RECT {
+            left: px_l,
+            top: px_t,
+            right: px_r,
+            bottom: px_b,
+        };
+        let exact_clip_dip = Rect::from_ltrb(
+            px_l as f32 / scale,
+            px_t as f32 / scale,
+            px_r as f32 / scale,
+            px_b as f32 / scale,
+        );
+
+        // Zero ONLY the dirty pixel rect so transparent premultiplied BGRA starts clean
+        // while lower-half DIB pixels remain 100% bit-for-bit untouched.
+        self.surface.clear_pixels_rect(px_rect);
+
+        let full_rect = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        unsafe {
+            self.dc_rt.BindDC(self.surface.hdc(), &full_rect)?;
+            self.rt.SetDpi(dpi, dpi);
+            self.rt
+                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            self.rt.BeginDraw();
+        }
+
+        let canvas = Canvas::new(
+            ctx,
+            &self.rt,
+            &self.brush,
+            dpi,
+            w as f32 / scale,
+            h as f32 / scale,
+        );
+        canvas.begin_draw_clip(exact_clip_dip);
+        let out = draw(&canvas, exact_clip_dip);
+        canvas.end_draw_clip();
+
+        unsafe {
+            self.rt.EndDraw(None, None)?;
+        }
+        Ok(Some((out, px_rect)))
+    }
+
+    /// Blit only `px_rect` from the persistent 32-bit DIB to `dst_hdc` (`BitBlt(SRCCOPY)`),
+    /// preserving premultiplied alpha into DWM Acrylic without transferring untouched pixels.
+    pub fn blit_region(&self, dst_hdc: HDC, px_rect: RECT) -> Result<()> {
+        let l = px_rect.left.clamp(0, self.surface.width());
+        let t = px_rect.top.clamp(0, self.surface.height());
+        let r = px_rect.right.clamp(0, self.surface.width());
+        let b = px_rect.bottom.clamp(0, self.surface.height());
+        let w = r - l;
+        let h = b - t;
+        if w <= 0 || h <= 0 {
+            return Ok(());
+        }
+        unsafe {
+            BitBlt(
+                dst_hdc,
+                l,
+                t,
+                w,
+                h,
+                Some(self.surface.hdc()),
+                l,
+                t,
+                SRCCOPY,
+            )
+        }
     }
 
     /// Commit the rendered premultiplied DIB to a `WS_EX_LAYERED` window.

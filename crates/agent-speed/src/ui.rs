@@ -312,8 +312,8 @@ impl PanelUiState {
         let dt = self
             .last_anim_tick
             .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
-            .unwrap_or(1.0 / 30.0)
-            .clamp(0.004, 0.10);
+            .unwrap_or(1.0 / 60.0)
+            .clamp(0.002, 0.10);
         self.last_anim_tick = Some(now);
         self.advance_animation(dt, target_speed, redline);
     }
@@ -901,6 +901,9 @@ pub mod win_render {
     const PAD_BOTTOM: f32 = 12.0;
     const CARD_GAP: f32 = 9.0;
     const CARD_RAD: f32 = 12.0;
+    const HERO_HEIGHT: f32 = 128.0;
+    /// Hero 与「实时」区之间 1px 细分割线的逻辑 Y 坐标（`PAD_TOP + HERO_HEIGHT`）。
+    const HERO_DIVIDER_Y: f32 = PAD_TOP + HERO_HEIGHT;
 
     /// 编译期嵌入的官方 MIT 14 档车标资产（零外部文件、零运行期磁盘 IO）。
     struct VehicleArtBundle {
@@ -967,6 +970,32 @@ pub mod win_render {
         capsule_state_from_view(&v)
     }
 
+    /// 计算 Hero 动画帧对应的严格局部脏区矩形（始终位于 `1px` 分割线之上，绝不触碰「实时」及以下静态区）。
+    /// 当用户向下滚动使 Hero 完全不可见（`scroll_y >= HERO_DIVIDER_Y - 3.0`）时返回 `None`，调用方直接跳过动画帧省电。
+    pub fn hero_dirty_rect(viewport_w: f32, scroll_y: f32) -> Option<Rect> {
+        if viewport_w <= 4.0 {
+            return None;
+        }
+        let visible_h = (HERO_DIVIDER_Y - 1.0 - scroll_y).floor();
+        if visible_h <= 2.0 {
+            return None;
+        }
+        Some(Rect::new(0.0, 0.0, viewport_w, visible_h))
+    }
+
+    /// 局部脏区回调：仅重绘顶部 Hero 区（3D 立体表盘 + 官方 MIT SVG 车标/IK + 44 DIP 阻尼大字 + 档位/副行 + 操作图标），
+    /// 下半截「实时」/「主机」/「Agent」/「今天」零重绘零位图复制。
+    pub fn paint_hero_region(
+        frame: &mut PopupFrame<'_>,
+        snap: &DashboardSnapshot,
+        ui: &mut PanelUiState,
+        _clip: Rect,
+    ) {
+        let inner_w = (frame.width - PAD_X * 2.0).max(200.0);
+        let hero_rect = Rect::new(PAD_X, PAD_TOP - frame.scroll_y, inner_w, HERO_HEIGHT);
+        draw_hero_section(frame, hero_rect, snap, ui);
+    }
+
     /// 绘制完整的 Agent 速率 Win11 Acrylic 弹出面板，返回总内容逻辑高度（DIP）。
     pub fn paint_dashboard(
         frame: &mut PopupFrame<'_>,
@@ -980,10 +1009,9 @@ pub mod win_render {
         let mut y = PAD_TOP;
 
         // 1. 顶部通透平铺 Hero 区（去嵌套框 + 112 DIP 立体玻璃表盘 + 44 DIP 阻尼滚动大字）
-        let hero_h = 128.0;
-        let hero_rect = Rect::new(PAD_X, y - scroll, inner_w, hero_h);
+        let hero_rect = Rect::new(PAD_X, y - scroll, inner_w, HERO_HEIGHT);
         draw_hero_section(frame, hero_rect, snap, ui);
-        y += hero_h;
+        y += HERO_HEIGHT;
 
         // Hero 与「实时」区之间 1px 细分割线
         frame.canvas.line(
