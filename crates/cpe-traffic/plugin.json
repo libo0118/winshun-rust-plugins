@@ -38,7 +38,6 @@
     "zh": "CPE 与路由器流量监控",
     "en": "CPE & Router Traffic"
   },
-  "settingsWindow": true,
   "commands": [
     {
       "id": "cpe",

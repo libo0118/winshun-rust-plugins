@@ -38,7 +38,6 @@
     "zh": "Agent 速率监控",
     "en": "Agent Speed Monitor"
   },
-  "settingsWindow": true,
   "commands": [
     {
       "id": "speed",
