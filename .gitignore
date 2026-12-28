@@ -1,0 +1,11 @@
+/target
+dist/
+*.wsplugin
+*.pdb
+*.log
+.env
+*.env
+*.key
+*.pem
+.DS_Store
+Thumbs.db

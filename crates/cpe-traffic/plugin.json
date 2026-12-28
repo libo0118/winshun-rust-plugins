@@ -1,0 +1,260 @@
+{
+  "$schema": "https://raw.githubusercontent.com/LingCore/WinShun-plugins/main/schema/plugin.schema.json",
+  "manifest": 1,
+  "id": "libo0118.cpe-traffic",
+  "name": {
+    "zh": "CPE 与路由器流量监控",
+    "en": "CPE & Router Traffic Monitor"
+  },
+  "version": "0.1.0",
+  "minWinShun": "0.25.0",
+  "description": {
+    "zh": "指定局域网段自动显示：任务栏原生胶囊实时查看 5G CPE 剩余流量与验证码，点击查看卡号、短信验证码与路由器各主机流量",
+    "en": "Auto-shown on target LAN subnet (e.g. 192.168.1.x): native taskbar pill for 5G CPE quota & OTP codes, plus OpenWrt router per-host traffic"
+  },
+  "author": "libo0118",
+  "license": "MIT",
+  "homepage": "https://github.com/libo0118/winshun-rust-plugins",
+  "runtime": {
+    "mode": "resident",
+    "program": "CpeTraffic.exe",
+    "start": "eager",
+    "sandbox": "normal",
+    "timeoutMs": 3000,
+    "debounceMs": 0,
+    "idleExitSec": 0,
+    "memoryMB": 256,
+    "encoding": "utf-8"
+  },
+  "permissions": [
+    "ui",
+    "network",
+    "notifications",
+    "processes",
+    "clipboard:write",
+    "winshun:open"
+  ],
+  "trayMenu": {
+    "zh": "CPE 与路由器流量监控",
+    "en": "CPE & Router Traffic"
+  },
+  "settingsWindow": true,
+  "commands": [
+    {
+      "id": "cpe",
+      "keyword": [
+        "cpe",
+        "流量",
+        "5g",
+        "路由"
+      ],
+      "title": {
+        "zh": "CPE 与路由器流量",
+        "en": "CPE & Router Traffic"
+      },
+      "description": {
+        "zh": "查看 5G CPE 套餐余量、实时速率与路由器各主机流量",
+        "en": "Check 5G CPE quota, live speed, and OpenWrt router per-host traffic"
+      },
+      "hint": {
+        "zh": "Enter 执行默认操作，Ctrl+Enter 复制卡号，Shift+Enter 打开 CPE 后台",
+        "en": "Enter runs default, Ctrl+Enter copies phone, Shift+Enter opens CPE panel"
+      },
+      "icon": "glyph:U+E870",
+      "mode": "list",
+      "actions": [
+        {
+          "id": "default",
+          "title": {
+            "zh": "打开面板 / 执行",
+            "en": "Open / Run"
+          },
+          "key": "Enter"
+        },
+        {
+          "id": "copy-phone",
+          "title": {
+            "zh": "复制当前卡号",
+            "en": "Copy Phone"
+          },
+          "key": "Ctrl+Enter"
+        },
+        {
+          "id": "open-cpe",
+          "title": {
+            "zh": "打开 CPE 后台",
+            "en": "Open CPE Panel"
+          },
+          "key": "Shift+Enter"
+        },
+        {
+          "id": "open-router",
+          "title": {
+            "zh": "打开路由器后台",
+            "en": "Open Router Web"
+          }
+        },
+        {
+          "id": "refresh",
+          "title": {
+            "zh": "立即刷新",
+            "en": "Refresh Now"
+          }
+        }
+      ]
+    },
+    {
+      "id": "yzm",
+      "keyword": [
+        "yzm",
+        "验证码",
+        "otp"
+      ],
+      "title": {
+        "zh": "CPE 短信验证码",
+        "en": "CPE OTP Codes"
+      },
+      "description": {
+        "zh": "快速查看并复制 5G CPE 收到的最新短信验证码",
+        "en": "Quickly view and copy OTP codes received by the 5G CPE"
+      },
+      "hint": {
+        "zh": "Enter 复制验证码，Shift+Enter 打开验证码面板",
+        "en": "Enter copies code, Shift+Enter opens OTP panel"
+      },
+      "icon": "glyph:U+E8D7",
+      "mode": "list",
+      "actions": [
+        {
+          "id": "default",
+          "title": {
+            "zh": "复制验证码",
+            "en": "Copy Code"
+          },
+          "key": "Enter"
+        },
+        {
+          "id": "open-panel",
+          "title": {
+            "zh": "打开验证码面板",
+            "en": "Open OTP Panel"
+          },
+          "key": "Shift+Enter"
+        },
+        {
+          "id": "open-cpe",
+          "title": {
+            "zh": "打开 CPE 后台",
+            "en": "Open CPE Panel"
+          }
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "key": "officeSubnet",
+      "type": "text",
+      "title": {
+        "zh": "目标局域网段前缀（留空常显）",
+        "en": "Target LAN subnet prefix (empty = always show)"
+      },
+      "default": "192.168.1."
+    },
+    {
+      "key": "cpeUrl",
+      "type": "text",
+      "title": {
+        "zh": "CPE Monitor 地址",
+        "en": "CPE Monitor URL"
+      },
+      "default": "http://192.168.1.1:8090"
+    },
+    {
+      "key": "routerSsh",
+      "type": "text",
+      "title": {
+        "zh": "路由器 SSH 别名（可选兜底，留空仅用 HTTP）",
+        "en": "Router SSH alias (optional fallback; empty = HTTP only)"
+      },
+      "default": ""
+    },
+    {
+      "key": "routerUrl",
+      "type": "text",
+      "title": {
+        "zh": "路由器后台地址",
+        "en": "Router Web URL"
+      },
+      "default": "http://192.168.1.1"
+    },
+    {
+      "key": "maskPhone",
+      "type": "bool",
+      "title": {
+        "zh": "手机号脱敏显示",
+        "en": "Mask phone number"
+      },
+      "default": true
+    },
+    {
+      "key": "barStyle",
+      "type": "choice",
+      "title": {
+        "zh": "任务栏胶囊显示",
+        "en": "Taskbar pill style"
+      },
+      "default": "remain",
+      "options": [
+        {
+          "value": "remain",
+          "title": {
+            "zh": "余量",
+            "en": "Remaining"
+          }
+        },
+        {
+          "value": "tail_remain",
+          "title": {
+            "zh": "尾号 + 余量",
+            "en": "Tail + Remaining"
+          }
+        },
+        {
+          "value": "remain_speed",
+          "title": {
+            "zh": "余量 + 速率",
+            "en": "Remaining + Speed"
+          }
+        }
+      ]
+    },
+    {
+      "key": "autoCopyOtp",
+      "type": "bool",
+      "title": {
+        "zh": "新验证码自动复制",
+        "en": "Auto-copy new OTP"
+      },
+      "default": true
+    },
+    {
+      "key": "otpNotify",
+      "type": "bool",
+      "title": {
+        "zh": "新验证码通知提醒",
+        "en": "Notify on new OTP"
+      },
+      "default": true
+    },
+    {
+      "key": "otpTtlMin",
+      "type": "number",
+      "title": {
+        "zh": "概览验证码有效期（分钟）",
+        "en": "Overview OTP TTL (minutes)"
+      },
+      "default": 5
+    }
+  ]
+}

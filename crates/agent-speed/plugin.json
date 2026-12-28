@@ -1,0 +1,188 @@
+{
+  "$schema": "https://raw.githubusercontent.com/LingCore/WinShun-plugins/main/schema/plugin.schema.json",
+  "manifest": 1,
+  "id": "libo0118.agent-speed",
+  "name": {
+    "zh": "Agent 速率监控",
+    "en": "Agent Speed Monitor"
+  },
+  "version": "0.1.0",
+  "minWinShun": "0.25.0",
+  "description": {
+    "zh": "实时监控本机与远程 AI Agent Token 输出速率、Swarm 父子代理树与今日费用",
+    "en": "Real-time monitor for local and remote AI Agent token speed, Swarm tree, and daily cost"
+  },
+  "author": "libo0118",
+  "license": "MIT",
+  "homepage": "https://github.com/libo0118/winshun-rust-plugins",
+  "runtime": {
+    "mode": "resident",
+    "program": "AgentSpeedPlugin.exe",
+    "start": "eager",
+    "sandbox": "normal",
+    "timeoutMs": 3000,
+    "debounceMs": 0,
+    "idleExitSec": 0,
+    "memoryMB": 256,
+    "encoding": "utf-8"
+  },
+  "permissions": [
+    "ui",
+    "files:read",
+    "processes",
+    "notifications",
+    "clipboard:write",
+    "winshun:open"
+  ],
+  "trayMenu": {
+    "zh": "Agent 速率监控",
+    "en": "Agent Speed Monitor"
+  },
+  "settingsWindow": true,
+  "commands": [
+    {
+      "id": "speed",
+      "keyword": [
+        "speed",
+        "tok",
+        "agy",
+        "速率"
+      ],
+      "title": {
+        "zh": "Agent 速率",
+        "en": "Agent Speed"
+      },
+      "description": {
+        "zh": "查看实时 tok/s、活跃 Swarm Agent、主机拆分与今日汇总",
+        "en": "Inspect live tok/s, active Swarm agents, host breakdown, and daily summary"
+      },
+      "hint": {
+        "zh": "Enter 复制摘要，Shift+Enter 打开速率面板，Ctrl+Enter 立即刷新",
+        "en": "Enter copies summary, Shift+Enter opens dashboard, Ctrl+Enter refreshes"
+      },
+      "icon": "glyph:U+E945",
+      "mode": "list",
+      "actions": [
+        {
+          "id": "default",
+          "title": {
+            "zh": "复制摘要",
+            "en": "Copy Summary"
+          },
+          "key": "Enter"
+        },
+        {
+          "id": "open-panel",
+          "title": {
+            "zh": "打开面板",
+            "en": "Open Panel"
+          },
+          "key": "Shift+Enter"
+        },
+        {
+          "id": "refresh",
+          "title": {
+            "zh": "立即刷新",
+            "en": "Refresh Now"
+          },
+          "key": "Ctrl+Enter"
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "key": "remoteHosts",
+      "type": "text",
+      "title": {
+        "zh": "远程 SSH 主机（逗号分隔）",
+        "en": "Remote SSH Hosts (comma-separated)"
+      },
+      "default": ""
+    },
+    {
+      "key": "redlineOutput",
+      "type": "number",
+      "title": {
+        "zh": "红线输出速率 (tok/s)",
+        "en": "Redline Output Speed (tok/s)"
+      },
+      "default": 2000
+    },
+    {
+      "key": "chartSeconds",
+      "type": "choice",
+      "title": {
+        "zh": "曲线时间窗口",
+        "en": "Chart Time Window"
+      },
+      "default": "120",
+      "options": [
+        {
+          "value": "60",
+          "title": {
+            "zh": "1 分钟",
+            "en": "1 min"
+          }
+        },
+        {
+          "value": "120",
+          "title": {
+            "zh": "2 分钟",
+            "en": "2 min"
+          }
+        },
+        {
+          "value": "300",
+          "title": {
+            "zh": "5 分钟",
+            "en": "5 min"
+          }
+        }
+      ]
+    },
+    {
+      "key": "showVehicleTier",
+      "type": "bool",
+      "title": {
+        "zh": "显示车辆速率档位",
+        "en": "Show Vehicle Speed Tier"
+      },
+      "default": true
+    },
+    {
+      "key": "showCost",
+      "type": "bool",
+      "title": {
+        "zh": "显示 API 等值费用",
+        "en": "Show API-Equivalent Cost"
+      },
+      "default": true
+    },
+    {
+      "key": "heliumFallbackPrice",
+      "type": "choice",
+      "title": {
+        "zh": "Gemini Helium 回退单价",
+        "en": "Gemini Helium Fallback Pricing"
+      },
+      "default": "none",
+      "options": [
+        {
+          "value": "none",
+          "title": {
+            "zh": "不估算（标未定价）",
+            "en": "None (Mark Unpriced)"
+          }
+        },
+        {
+          "value": "hydrogen",
+          "title": {
+            "zh": "按 Hydrogen 单价估算",
+            "en": "Estimate Using Hydrogen Rates"
+          }
+        }
+      ]
+    }
+  ]
+}
