@@ -331,6 +331,8 @@ struct RemoteSharedInbox {
     statuses: HashMap<String, HostConnectionStatus>,
     /// `host -> 最近 8 次 tick 的 (remote_ts - local_recv_ms) 采样`，取最大值估算最小延迟时钟偏移 `δ = remote - local`
     clock_samples: HashMap<String, VecDeque<i64>>,
+    /// 远程探针最近一次推送的官方 `agy usage --json` 账号额度快照
+    latest_quota: Option<crate::quota::QuotaSnapshot>,
     /// 远程数据自上次 `poll_into_engine` 后是否有非心跳变更
     dirty: bool,
 }
@@ -417,6 +419,26 @@ impl AntigravitySource {
     }
 
     /// 动态更新远程 SSH 主机列表（响应 WinShun `settingsChanged`）。
+    /// 取走远程探针推送的最新官方 `agy` 额度快照（若无新增返回 `None`）。
+    pub fn take_remote_quota(&self) -> Option<crate::quota::QuotaSnapshot> {
+        self.remote_inbox
+            .lock()
+            .ok()
+            .and_then(|mut g| g.latest_quota.take())
+    }
+
+    /// 通过现有 SSH 长连接 stdin 通知远端 `agent-speed-probe` 立刻重拉一次 `agy usage --json`。
+    pub fn request_remote_quota_refresh(&self) {
+        for w in &self.remote_workers {
+            if let Ok(mut slot) = w.active_stdin.lock() {
+                if let Some(ref mut stdin) = *slot {
+                    let _ = stdin.write_all(b"refresh_quota\n");
+                    let _ = stdin.flush();
+                }
+            }
+        }
+    }
+
     pub fn update_remote_hosts(&mut self, hosts: Vec<String>) {
         self.config.remote_hosts = hosts.clone();
         self.sync_remote_workers(&hosts);
@@ -1894,6 +1916,9 @@ struct RemoteTick {
     /// 已下线/跨日移除的节点 `cid`
     #[serde(default)]
     live_removed: Vec<String>,
+    /// 远程探针通过现有 SSH 管道顺带推送的官方 `agy usage --json` 额度快照
+    #[serde(default)]
+    quota: Option<crate::quota::QuotaSnapshot>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2194,6 +2219,13 @@ fn apply_remote_tick(
     let raw_delta = samples.iter().copied().max().unwrap_or(0);
     // 偏差 ≥ 250ms 时进行校正，避免 NTP 已同步主机引入微小抖动
     let delta = if raw_delta.abs() >= 250 { raw_delta } else { 0 };
+
+    if let Some(mut q) = tick.quota {
+        q.host = host.to_string();
+        q.fetched_at_ms = local_recv_ms;
+        guard.latest_quota = Some(q);
+        guard.dirty = true;
+    }
 
     for t in tick.turns {
         let dedup_key = if !t.rid.is_empty() {
@@ -2833,5 +2865,21 @@ mod tests {
             let g = inbox.lock().unwrap();
             assert_eq!(g.live_by_host.get("linux-dev").unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn remote_tick_parses_probe_quota_payload_into_inbox() {
+        let line = r#"{"ok":true,"ts":1798509790052,"hb":true,"quota":{"source":"agy","host":"remote","fetched_at_ms":1798509789847,"groups":[{"id":"gemini","label":"Gemini","buckets":[{"window":"5h","remaining_pct":83.0,"reset_at_ms":1798515180000},{"window":"weekly","remaining_pct":96.0,"reset_at_ms":1798936159000}]},{"id":"claude","label":"Claude / GPT","buckets":[{"window":"5h","remaining_pct":100.0},{"window":"weekly","remaining_pct":34.0,"reset_at_ms":1798762875000}]}]}}"#;
+        let tick: RemoteTick = serde_json::from_str(line).expect("parse RemoteTick with quota");
+        let inbox = Arc::new(Mutex::new(RemoteSharedInbox::default()));
+        let catalog = ModelCatalog::new();
+        apply_remote_tick("linux-box", 28_800, &catalog, tick, &inbox);
+        let guard = inbox.lock().unwrap();
+        let q = guard.latest_quota.as_ref().expect("quota stored in inbox");
+        assert_eq!(q.source, "agy");
+        assert_eq!(q.host, "linux-box");
+        assert_eq!(q.groups.len(), 2);
+        assert_eq!(q.groups[0].buckets[0].remaining_pct, 83.0);
+        assert_eq!(q.groups[1].buckets[1].remaining_pct, 34.0);
     }
 }

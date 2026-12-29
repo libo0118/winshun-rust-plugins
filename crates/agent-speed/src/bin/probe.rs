@@ -32,7 +32,12 @@ mod linux_probe {
     use std::ffi::{c_void, CString};
     use std::io::{self, BufWriter, Write};
     use std::os::unix::ffi::OsStrExt;
+    use agent_speed::quota::{
+        find_agy_binary, run_agy_usage_once, QuotaSnapshot, AGY_POLL_INTERVAL_SECS,
+    };
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     // Linux <sys/inotify.h> & <poll.h> ABI constants
@@ -204,13 +209,17 @@ mod linux_probe {
         live_delta: &'a Vec<WireLive>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         live_removed: &'a Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        quota: Option<&'a QuotaSnapshot>,
     }
 
     #[derive(Serialize)]
-    struct WireHeartbeat {
+    struct WireHeartbeat<'a> {
         ok: bool,
         ts: i64,
         hb: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        quota: Option<&'a QuotaSnapshot>,
     }
 
     #[derive(Serialize)]
@@ -398,18 +407,83 @@ mod linux_probe {
         (delta, removed)
     }
 
-    fn stdin_is_closed(revents: i16) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StdinEvent {
+        None,
+        Closed,
+        RefreshQuota,
+    }
+
+    fn poll_stdin_event(revents: i16) -> StdinEvent {
         if (revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 {
-            return true;
+            return StdinEvent::Closed;
         }
         if (revents & POLLIN) != 0 {
-            let mut tmp = [0u8; 64];
+            let mut tmp = [0u8; 128];
             let n = unsafe { read(STDIN_FILENO, tmp.as_mut_ptr() as *mut c_void, tmp.len()) };
             if n <= 0 {
-                return true;
+                return StdinEvent::Closed;
+            }
+            if let Ok(s) = std::str::from_utf8(&tmp[..n as usize]) {
+                if s.contains("refresh") {
+                    return StdinEvent::RefreshQuota;
+                }
             }
         }
-        false
+        StdinEvent::None
+    }
+
+    struct QuotaThreadState {
+        latest: Mutex<(u64, Option<QuotaSnapshot>)>,
+        wake: (Mutex<bool>, Condvar),
+        stop: AtomicBool,
+    }
+
+    fn spawn_probe_quota_thread() -> Option<Arc<QuotaThreadState>> {
+        find_agy_binary()?;
+        let state = Arc::new(QuotaThreadState {
+            latest: Mutex::new((0, None)),
+            wake: (Mutex::new(false), Condvar::new()),
+            stop: AtomicBool::new(false),
+        });
+        let st = state.clone();
+        let _ = std::thread::Builder::new()
+            .name("probe-quota".to_string())
+            .spawn(move || {
+                // 启动延迟 1.5s，确保首帧速度快照先零延迟发出
+                {
+                    let (lk, cv) = &st.wake;
+                    if let Ok(g) = lk.lock() {
+                        let _ = cv.wait_timeout(g, Duration::from_millis(1500));
+                    }
+                }
+                let mut last_run: Option<Instant> = None;
+                while !st.stop.load(Ordering::SeqCst) {
+                    let allow = last_run
+                        .map(|t| t.elapsed() >= Duration::from_secs(25))
+                        .unwrap_or(true);
+                    if allow {
+                        last_run = Some(Instant::now());
+                        if let Some(q) = run_agy_usage_once("remote") {
+                            if let Ok(mut slot) = st.latest.lock() {
+                                slot.0 = slot.0.wrapping_add(1);
+                                slot.1 = Some(q);
+                            }
+                        }
+                    }
+                    let (lk, cv) = &st.wake;
+                    if let Ok(mut woken) = lk.lock() {
+                        if !*woken && !st.stop.load(Ordering::SeqCst) {
+                            let (g, _) = cv
+                                .wait_timeout(woken, Duration::from_secs(AGY_POLL_INTERVAL_SECS))
+                                .unwrap_or_else(|e| e.into_inner());
+                            woken = g;
+                        }
+                        *woken = false;
+                    }
+                }
+            });
+        Some(state)
     }
 
     fn write_json_line<T: Serialize>(out: &mut BufWriter<io::StdoutLock<'_>>, val: &T) -> bool {
@@ -497,6 +571,29 @@ mod linux_probe {
         };
         trim_heap_after_init();
 
+        let quota_state = spawn_probe_quota_thread();
+        let mut last_sent_quota_seq: u64 = 0;
+        let take_pending_quota = |last_seq: &mut u64| -> Option<QuotaSnapshot> {
+            let st = quota_state.as_ref()?;
+            let guard = st.latest.lock().ok()?;
+            if guard.0 != *last_seq {
+                if let Some(ref q) = guard.1 {
+                    *last_seq = guard.0;
+                    return Some(q.clone());
+                }
+            }
+            None
+        };
+        let wake_quota = || {
+            if let Some(ref st) = quota_state {
+                let (lk, cv) = &st.wake;
+                if let Ok(mut w) = lk.lock() {
+                    *w = true;
+                    cv.notify_all();
+                }
+            }
+        };
+
         let mut last_emit = Instant::now();
         let mut last_scan = Instant::now();
         let mut last_discovery = Instant::now();
@@ -514,7 +611,7 @@ mod linux_probe {
                 next_deadline = next_deadline.min(db_dl.max(scan_rl));
             }
 
-            let timeout_ms = {
+            let mut timeout_ms = {
                 let d = next_deadline.saturating_duration_since(now);
                 let ms = d.as_millis().min(i32::MAX as u128) as i32;
                 if ms == 0 && !d.is_zero() {
@@ -523,6 +620,10 @@ mod linux_probe {
                     ms
                 }
             };
+            // 有后台额度线程且尚未发出过首次额度时，缩短 poll 等待至 1.5s，拿到额度立刻推送
+            if quota_state.is_some() && last_sent_quota_seq == 0 {
+                timeout_ms = timeout_ms.min(1500);
+            }
 
             if let Some(ref w) = watcher {
                 let mut fds = [
@@ -539,8 +640,10 @@ mod linux_probe {
                 ];
                 let rc = unsafe { poll(fds.as_mut_ptr(), fds.len(), timeout_ms) };
                 if rc > 0 {
-                    if stdin_is_closed(fds[1].revents) {
-                        break;
+                    match poll_stdin_event(fds[1].revents) {
+                        StdinEvent::Closed => break,
+                        StdinEvent::RefreshQuota => wake_quota(),
+                        StdinEvent::None => {}
                     }
                     if (fds[0].revents & POLLIN) != 0 && w.drain_dirty_paths(&mut pending_dirty) {
                         if debounce_deadline.is_none() {
@@ -556,8 +659,12 @@ mod linux_probe {
                     revents: 0,
                 }];
                 let rc = unsafe { poll(fds.as_mut_ptr(), 1, timeout_ms.min(250)) };
-                if rc > 0 && stdin_is_closed(fds[0].revents) {
-                    break;
+                if rc > 0 {
+                    match poll_stdin_event(fds[0].revents) {
+                        StdinEvent::Closed => break,
+                        StdinEvent::RefreshQuota => wake_quota(),
+                        StdinEvent::None => {}
+                    }
                 }
                 debounce_deadline = Some(Instant::now());
             }
@@ -574,13 +681,16 @@ mod linux_probe {
                 >= Duration::from_millis(DISCOVERY_INTERVAL_MS);
 
             if !debounce_ready && !discovery_due {
-                if after.saturating_duration_since(last_emit)
-                    >= Duration::from_millis(HEARTBEAT_INTERVAL_MS)
+                let pending_quota = take_pending_quota(&mut last_sent_quota_seq);
+                if pending_quota.is_some()
+                    || after.saturating_duration_since(last_emit)
+                        >= Duration::from_millis(HEARTBEAT_INTERVAL_MS)
                 {
                     let hb = WireHeartbeat {
                         ok: true,
                         ts: now_epoch_ms(),
                         hb: true,
+                        quota: pending_quota.as_ref(),
                     };
                     if !write_json_line(&mut out, &hb) {
                         break;
@@ -630,10 +740,12 @@ mod linux_probe {
             let curr_live_map = build_live_map(source.active_agents(), today_start_ms);
             let (live_delta, live_removed) = diff_live_maps(&mut last_live_map, curr_live_map);
 
+            let pending_quota = take_pending_quota(&mut last_sent_quota_seq);
             if !turns.is_empty()
                 || !tools.is_empty()
                 || !live_delta.is_empty()
                 || !live_removed.is_empty()
+                || pending_quota.is_some()
             {
                 let payload = WireDeltaTick {
                     ok: true,
@@ -642,6 +754,7 @@ mod linux_probe {
                     tools: &tools,
                     live_delta: &live_delta,
                     live_removed: &live_removed,
+                    quota: pending_quota.as_ref(),
                 };
                 if !write_json_line(&mut out, &payload) {
                     break;
@@ -654,11 +767,20 @@ mod linux_probe {
                     ok: true,
                     ts: now_epoch_ms(),
                     hb: true,
+                    quota: None,
                 };
                 if !write_json_line(&mut out, &hb) {
                     break;
                 }
                 last_emit = Instant::now();
+            }
+        }
+        if let Some(ref st) = quota_state {
+            st.stop.store(true, Ordering::SeqCst);
+            let (lk, cv) = &st.wake;
+            if let Ok(mut w) = lk.lock() {
+                *w = true;
+                cv.notify_all();
             }
         }
     }

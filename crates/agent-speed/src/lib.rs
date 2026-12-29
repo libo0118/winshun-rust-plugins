@@ -6,5 +6,6 @@
 pub mod metrics;
 pub mod pricing;
 pub mod proto;
+pub mod quota;
 pub mod source;
 pub mod sources;

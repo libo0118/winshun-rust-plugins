@@ -26,6 +26,10 @@ use agent_speed::metrics::{
     MetricsEngine,
 };
 use agent_speed::pricing::{self, SharedPriceTable};
+use agent_speed::quota::{
+    discover_lan_bridge_url, find_agy_binary, run_agy_usage_once, QuotaCoordinator,
+    AGY_POLL_INTERVAL_SECS, BRIDGE_POLL_INTERVAL_SECS,
+};
 use agent_speed::source::now_epoch_ms;
 use agent_speed::sources::antigravity::{
     parse_remote_hosts_setting, AntigravityConfig, AntigravitySource,
@@ -46,6 +50,8 @@ const PLUGIN_VERSION: &str = "0.1.0";
 struct RuntimeConfig {
     metrics: MetricsConfig,
     remote_hosts: Vec<String>,
+    quota_bridge_url: String,
+    quota_bridge_key: String,
     version: u64,
 }
 
@@ -54,6 +60,8 @@ impl Default for RuntimeConfig {
         Self {
             metrics: MetricsConfig::default(),
             remote_hosts: Vec::new(),
+            quota_bridge_url: String::new(),
+            quota_bridge_key: String::new(),
             version: 0,
         }
     }
@@ -66,6 +74,12 @@ impl RuntimeConfig {
             if let Some(raw) = settings.get("remoteHosts").and_then(|v| v.as_str()) {
                 self.remote_hosts = parse_remote_hosts_setting(raw);
             }
+        }
+        if let Some(raw) = settings.get("quotaBridgeUrl").and_then(|v| v.as_str()) {
+            self.quota_bridge_url = raw.trim().to_string();
+        }
+        if let Some(raw) = settings.get("quotaBridgeKey").and_then(|v| v.as_str()) {
+            self.quota_bridge_key = raw.trim().to_string();
         }
         self.version = self.version.wrapping_add(1);
     }
@@ -91,6 +105,9 @@ struct SharedApp {
     latest_summary: Mutex<CapsuleSummary>,
     price_table: SharedPriceTable,
     price_sync_cancel: HttpCancel,
+    quota_coord: Mutex<QuotaCoordinator>,
+    quota_gate: (Mutex<bool>, Condvar),
+    force_quota_refresh: AtomicBool,
     disable_remote: bool,
     collector_started: AtomicBool,
     force_poll: AtomicBool,
@@ -134,6 +151,9 @@ impl SharedApp {
             latest_summary: Mutex::new(initial_summary),
             price_table,
             price_sync_cancel: HttpCancel::new(),
+            quota_coord: Mutex::new(QuotaCoordinator::default()),
+            quota_gate: (Mutex::new(false), Condvar::new()),
+            force_quota_refresh: AtomicBool::new(false),
             disable_remote,
             collector_started: AtomicBool::new(false),
             force_poll: AtomicBool::new(false),
@@ -227,10 +247,25 @@ impl SharedApp {
         self.notify_collector();
     }
 
+    fn notify_quota(&self) {
+        let (lk, cv) = &self.quota_gate;
+        if let Ok(mut w) = lk.lock() {
+            *w = true;
+            cv.notify_all();
+        }
+    }
+
+    fn request_quota_refresh(&self) {
+        self.force_quota_refresh.store(true, Ordering::SeqCst);
+        self.notify_quota();
+        self.request_immediate_poll();
+    }
+
     fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.price_sync_cancel.abort();
         self.notify_collector();
+        self.notify_quota();
         self.notify_anim();
         #[cfg(windows)]
         {
@@ -277,6 +312,10 @@ impl SharedApp {
             Arc::clone(&self.shutdown),
             self.price_sync_cancel.clone(),
         );
+        let shared_q = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("agy-quota-fallback".to_string())
+            .spawn(move || quota_fallback_loop(shared_q));
         let shared = Arc::clone(self);
         let _ = thread::Builder::new()
             .name("agy-collector".to_string())
@@ -288,6 +327,123 @@ impl SharedApp {
 /// - 活跃态常规 `500ms`（2 Hz），`agy-fswatch` 靶向 `mark_dirty` 触发最小 `100ms` 间隔（最高 10 Hz）；
 /// - 闭窗且完全静止（`live==0 && generating==0 && tools==0`）自动退避至 `1500ms` 巡检，有事件 0ms 瞬醒；
 /// - 闭窗且无 RPC `query` 需求时仅走 `<0.05ms` 的 `poll_into_engine` + `capsule_summary`，零 Agent 树/曲线构造开销！
+
+/// 双源额度兜底轮询线程：严格执行「有 `agy`（远端优先，其次本机）优先用 `agy`，无新鲜 `agy` 时回退本机 `lan-bridge`」。
+fn quota_fallback_loop(shared: Arc<SharedApp>) {
+    // 若配置了远程主机，启动后保留 15 秒宽限期让远端 `agent-speed-probe` 先推送官方 `agy` 额度
+    let boot_grace_until = Instant::now() + Duration::from_secs(15);
+
+    let mut last_local_agy: Option<Instant> = None;
+    let mut last_bridge: Option<Instant> = None;
+    #[cfg(windows)]
+    let mut cached_bridge_sid: Option<String> = None;
+    #[cfg(windows)]
+    let mut last_bridge_key = String::new();
+
+    while !shared.shutdown.load(Ordering::SeqCst) {
+        let forced = shared.force_quota_refresh.swap(false, Ordering::SeqCst);
+        let (show_quota, bridge_url_cfg, bridge_key_cfg) = shared
+            .config
+            .lock()
+            .map(|g| {
+                (
+                    g.metrics.show_quota,
+                    g.quota_bridge_url.clone(),
+                    g.quota_bridge_key.clone(),
+                )
+            })
+            .unwrap_or((true, String::new(), String::new()));
+
+        if show_quota {
+            let now_ms = now_epoch_ms();
+            let remote_agy_fresh = shared
+                .quota_coord
+                .lock()
+                .map(|c| c.has_fresh_remote_agy(now_ms))
+                .unwrap_or(false);
+
+            // 1. 远端 `agy` 已新鲜在线 -> 零开销跳过本地 agy 与 lan-bridge 探测
+            if !remote_agy_fresh {
+                // 2. 优先尝试本机官方 `agy` CLI
+                let mut got_local_agy = false;
+                if find_agy_binary().is_some() {
+                    let due = forced
+                        || last_local_agy
+                            .map(|t| t.elapsed() >= Duration::from_secs(AGY_POLL_INTERVAL_SECS))
+                            .unwrap_or(true);
+                    if due {
+                        last_local_agy = Some(Instant::now());
+                        if let Some(q) = run_agy_usage_once("local") {
+                            if let Ok(mut c) = shared.quota_coord.lock() {
+                                c.update_local_agy(q);
+                            }
+                            got_local_agy = true;
+                            shared.request_immediate_poll();
+                        }
+                    }
+                }
+
+                // 3. 既无新鲜远端 `agy` 也无新鲜本机 `agy` -> 自动回退本地 `antigravity-lan-bridge`
+                //    若配置了远程主机且尚在启动 15s 宽限期内（非手动强刷），先等远端 `agy` 到达再决定是否回退
+                let has_remote = shared
+                    .config
+                    .lock()
+                    .map(|g| !g.remote_hosts.is_empty())
+                    .unwrap_or(false);
+                let in_remote_grace = !forced && has_remote && Instant::now() < boot_grace_until;
+                let any_agy_fresh = got_local_agy
+                    || shared
+                        .quota_coord
+                        .lock()
+                        .map(|c| c.has_fresh_agy(now_epoch_ms()))
+                        .unwrap_or(false);
+                if !any_agy_fresh && !in_remote_grace {
+                    let due = forced
+                        || last_bridge
+                            .map(|t| t.elapsed() >= Duration::from_secs(BRIDGE_POLL_INTERVAL_SECS))
+                            .unwrap_or(true);
+                    if due {
+                        if let Some(url) = discover_lan_bridge_url(&bridge_url_cfg) {
+                            last_bridge = Some(Instant::now());
+                            #[cfg(windows)]
+                            {
+                                if last_bridge_key != bridge_key_cfg {
+                                    cached_bridge_sid = None;
+                                    last_bridge_key = bridge_key_cfg.clone();
+                                }
+                                if let Ok(q) = agent_speed::quota::fetch_lan_bridge_quota(
+                                    &url,
+                                    &bridge_key_cfg,
+                                    &mut cached_bridge_sid,
+                                    Some(&shared.price_sync_cancel),
+                                ) {
+                                    if let Ok(mut c) = shared.quota_coord.lock() {
+                                        c.update_lan_bridge(q);
+                                    }
+                                    shared.request_immediate_poll();
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            let _ = (url, bridge_key_cfg);
+                        }
+                    }
+                }
+            }
+        }
+
+        let (lk, cv) = &shared.quota_gate;
+        if let Ok(mut w) = lk.lock() {
+            if !*w && !shared.shutdown.load(Ordering::SeqCst) {
+                let (g, _) = cv
+                    .wait_timeout(w, Duration::from_secs(15))
+                    .unwrap_or_else(|e| e.into_inner());
+                w = g;
+            }
+            *w = false;
+        }
+    }
+}
+
 fn collector_loop(shared: Arc<SharedApp>) {
     const ACTIVE_PUBLISH_INTERVAL: Duration = Duration::from_millis(500);
     const IDLE_PUBLISH_INTERVAL: Duration = Duration::from_millis(1500);
@@ -354,7 +510,21 @@ fn collector_loop(shared: Arc<SharedApp>) {
 
         // 零堆分配高频增量轮询（无变更直接跳过 129+ 节点克隆）
         let now_ms = now_epoch_ms();
+        if shared.force_quota_refresh.load(Ordering::Relaxed) {
+            source.request_remote_quota_refresh();
+        }
         let _ingested = source.poll_into_engine(&mut engine, now_ms);
+        if let Some(rq) = source.take_remote_quota() {
+            if let Ok(mut c) = shared.quota_coord.lock() {
+                c.update_remote_agy(rq);
+            }
+        }
+        let effective_quota = shared
+            .quota_coord
+            .lock()
+            .ok()
+            .and_then(|c| c.effective(now_ms));
+        let quota_changed = engine.set_quota(effective_quota);
 
         // 始终先走 `<0.05ms` 极速胶囊摘要（维护峰值 + 驱动任务栏）
         let summary = engine.capsule_summary(now_ms);
@@ -366,6 +536,7 @@ fn collector_loop(shared: Arc<SharedApp>) {
         let demand_full = panel_open
             || !did_initial_full_snap
             || cfg_updated
+            || quota_changed
             || shared.full_snap_demand_until_ms.load(Ordering::Relaxed) >= now_ms;
 
         let mut _panel_changed = false;
@@ -552,7 +723,7 @@ impl PluginHandler for AgentSpeedRpcHandler {
                 ActionResult::single(Effect::hide())
             }
             "refresh" => {
-                self.shared.request_immediate_poll();
+                self.shared.request_quota_refresh();
                 ActionResult::with_effects(vec![
                     Effect::keep(),
                     Effect::notify("正在刷新 Agent 速率..."),
@@ -581,6 +752,7 @@ impl PluginHandler for AgentSpeedRpcHandler {
         if let Ok(mut cfg) = self.shared.config.lock() {
             cfg.apply_settings(&settings, self.shared.disable_remote);
         }
+        self.shared.notify_quota();
         self.shared.request_immediate_poll();
     }
 
@@ -610,8 +782,8 @@ impl PluginHandler for AgentSpeedRpcHandler {
                 }
             }
             "refresh" => {
-                self.shared.request_immediate_poll();
-                let _ = sender.notify_footer("正在刷新 Agent 速率...");
+                self.shared.request_quota_refresh();
+                let _ = sender.notify_footer("正在刷新 Agent 速率与额度...");
             }
             _ => {}
         }
@@ -1092,7 +1264,7 @@ mod win_app {
                         }
                         ACTION_REFRESH => {
                             ui_action.borrow_mut().mark_refreshing();
-                            shared_action.request_immediate_poll();
+                            shared_action.request_quota_refresh();
                             if let Some(ref p) = *popup_for_action.borrow() {
                                 p.invalidate();
                             }

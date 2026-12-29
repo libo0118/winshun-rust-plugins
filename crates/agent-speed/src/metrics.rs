@@ -174,6 +174,7 @@ pub struct MetricsConfig {
     pub chart_seconds: usize,
     pub show_vehicle_tier: bool,
     pub show_cost: bool,
+    pub show_quota: bool,
     pub helium_fallback_price: HeliumFallbackPrice,
     pub tz_offset_secs: i32,
 }
@@ -185,6 +186,7 @@ impl Default for MetricsConfig {
             chart_seconds: 120,
             show_vehicle_tier: true,
             show_cost: true,
+            show_quota: true,
             helium_fallback_price: HeliumFallbackPrice::None,
             tz_offset_secs: system_tz_offset_secs(),
         }
@@ -216,6 +218,9 @@ impl MetricsConfig {
         }
         if let Some(v) = settings.get("showCost").and_then(|v| v.as_bool()) {
             self.show_cost = v;
+        }
+        if let Some(v) = settings.get("showQuota").and_then(|v| v.as_bool()) {
+            self.show_quota = v;
         }
         if let Some(v) = settings.get("heliumFallbackPrice").and_then(|v| v.as_str()) {
             self.helium_fallback_price = HeliumFallbackPrice::from_setting(v);
@@ -994,6 +999,9 @@ pub struct DashboardSnapshot {
     pub today: TodaySummary,
     pub show_vehicle_tier: bool,
     pub show_cost: bool,
+    pub show_quota: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<crate::quota::QuotaSnapshot>,
 }
 
 #[derive(Debug, Clone)]
@@ -1124,6 +1132,7 @@ pub struct MetricsEngine {
     last_peak_event_ms: Option<i64>,
     /// 状态变更版本号（用于 `snapshot_cached` 100ms 防重复构树）
     state_version: u64,
+    quota: Option<crate::quota::QuotaSnapshot>,
     cached_snapshot: Option<(i64, u64, DashboardSnapshot)>,
 }
 
@@ -1162,6 +1171,7 @@ impl MetricsEngine {
             live_max_output_at_ms: None,
             last_peak_event_ms: None,
             state_version: 0,
+            quota: None,
             cached_snapshot: None,
         }
     }
@@ -1174,6 +1184,17 @@ impl MetricsEngine {
         self.state_version = self.state_version.wrapping_add(1);
         self.cached_snapshot = None;
         &mut self.config
+    }
+
+    pub fn set_quota(&mut self, quota: Option<crate::quota::QuotaSnapshot>) -> bool {
+        if self.quota != quota {
+            self.quota = quota;
+            self.state_version = self.state_version.wrapping_add(1);
+            self.cached_snapshot = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// 注册数据源元信息（展示名与颜色）。
@@ -2331,6 +2352,8 @@ impl MetricsEngine {
             today,
             show_vehicle_tier: self.config.show_vehicle_tier,
             show_cost: self.config.show_cost,
+            show_quota: self.config.show_quota,
+            quota: self.quota.clone(),
         }
     }
 
@@ -2930,6 +2953,48 @@ pub fn build_query_items(snap: &DashboardSnapshot, query_text: &str) -> Vec<Valu
             "actions": standard_actions,
             "data": { "kind": "overview" }
         }));
+    }
+
+    // 1.5 共享账号额度（有数据时展示）
+    if snap.show_quota {
+        if let Some(ref quota) = snap.quota {
+            if !quota.groups.is_empty() {
+                let mut parts = Vec::new();
+                for g in &quota.groups {
+                    let b_str: Vec<String> = g
+                        .buckets
+                        .iter()
+                        .map(|b| {
+                            let w = if b.window == "weekly" { "7d" } else { b.window.as_str() };
+                            format!(
+                                "{w} {}%({})",
+                                b.remaining_pct.round() as i32,
+                                crate::quota::format_reset_countdown(b.reset_at_ms, snap.now_ms, b.remaining_pct)
+                            )
+                        })
+                        .collect();
+                    parts.push(format!("{}: {}", g.label, b_str.join(" / ")));
+                }
+                let q_title = format!("[额度] {}", parts.join(" · "));
+                let q_sub = format!(
+                    "共享账号 · 来源 {} · {}",
+                    quota.source,
+                    crate::quota::format_quota_age(quota.fetched_at_ms, snap.now_ms)
+                );
+                if matches_filter(&format!("quota 额度 {q_title} {q_sub}")) {
+                    items.push(json!({
+                        "id": "speed:quota",
+                        "title": q_title,
+                        "subtitle": q_sub,
+                        "icon": "glyph:U+E945",
+                        "score": 94,
+                        "copy": format!("{q_title} | {q_sub}"),
+                        "actions": standard_actions,
+                        "data": { "kind": "quota", "source": quota.source }
+                    }));
+                }
+            }
+        }
     }
 
     // 2. 主机拆分

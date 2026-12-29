@@ -648,8 +648,22 @@ impl WinHttpClient {
         timeout_ms: u32,
         cancel: Option<&HttpCancel>,
     ) -> Result<(u16, String), String> {
+        self.request_text("GET", url, &[], None, timeout_ms, cancel)
+    }
+
+    /// Execute an HTTP request with optional custom headers and body via WinHTTP.
+    #[cfg(windows)]
+    pub fn request_text(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        req_body: Option<&[u8]>,
+        timeout_ms: u32,
+        cancel: Option<&HttpCancel>,
+    ) -> Result<(u16, String), String> {
         use std::ffi::c_void;
-        use windows::core::{w, HSTRING, PCWSTR};
+        use windows::core::{HSTRING, PCWSTR};
         use windows::Win32::Networking::WinHttp::{
             WinHttpCloseHandle, WinHttpConnect, WinHttpOpenRequest, WinHttpQueryDataAvailable,
             WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
@@ -699,10 +713,11 @@ impl WinHttpClient {
         } else {
             WINHTTP_OPEN_REQUEST_FLAGS(0)
         };
+        let method_w = HSTRING::from(method);
         let request = unsafe {
             WinHttpOpenRequest(
                 connect,
-                w!("GET"),
+                PCWSTR(method_w.as_ptr()),
                 PCWSTR(path_w.as_ptr()),
                 PCWSTR::null(),
                 PCWSTR::null(),
@@ -766,8 +781,30 @@ impl WinHttpClient {
             let _ = WinHttpSetTimeouts(request, conn_ms, conn_ms, conn_ms, recv_ms);
         }
 
+        let hdr_u16: Vec<u16> = if headers.is_empty() {
+            Vec::new()
+        } else {
+            let mut s = String::new();
+            for (k, v) in headers {
+                s.push_str(k);
+                s.push_str(": ");
+                s.push_str(v);
+                s.push_str("\r\n");
+            }
+            s.encode_utf16().collect()
+        };
+        let hdr_slice = if hdr_u16.is_empty() {
+            None
+        } else {
+            Some(hdr_u16.as_slice())
+        };
+        let (body_ptr, body_len) = match req_body {
+            Some(b) if !b.is_empty() => (Some(b.as_ptr() as *const c_void), b.len() as u32),
+            _ => (None, 0u32),
+        };
+
         unsafe {
-            WinHttpSendRequest(request, None, None, 0, 0, 0).map_err(|e| {
+            WinHttpSendRequest(request, hdr_slice, body_ptr, body_len, body_len, 0).map_err(|e| {
                 if cancel.is_some_and(|c| c.is_aborted()) {
                     "request cancelled".to_string()
                 } else {
@@ -856,6 +893,19 @@ impl WinHttpClient {
     pub fn get_text(
         &self,
         url: &str,
+        timeout_ms: u32,
+        cancel: Option<&HttpCancel>,
+    ) -> Result<(u16, String), String> {
+        self.request_text("GET", url, &[], None, timeout_ms, cancel)
+    }
+
+    #[cfg(not(windows))]
+    pub fn request_text(
+        &self,
+        _method: &str,
+        url: &str,
+        _headers: &[(&str, &str)],
+        _req_body: Option<&[u8]>,
         _timeout_ms: u32,
         cancel: Option<&HttpCancel>,
     ) -> Result<(u16, String), String> {
@@ -863,7 +913,7 @@ impl WinHttpClient {
             return Err("request cancelled".to_string());
         }
         let _ = parse_http_url(url)?;
-        Err("WinHttpClient::get_text is only available on Windows".to_string())
+        Err("WinHttpClient::request_text is only available on Windows".to_string())
     }
 }
 

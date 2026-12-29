@@ -182,6 +182,33 @@
           }
         }
       ]
+    },
+    {
+      "key": "showQuota",
+      "type": "bool",
+      "title": {
+        "zh": "显示 Antigravity 账号额度（优先 agy，回退 LAN Bridge）",
+        "en": "Show Antigravity Account Quota (agy first, LAN Bridge fallback)"
+      },
+      "default": true
+    },
+    {
+      "key": "quotaBridgeUrl",
+      "type": "text",
+      "title": {
+        "zh": "LAN Bridge 本地地址（回退用，留空自动探测）",
+        "en": "Local LAN Bridge URL (fallback, blank = auto-detect)"
+      },
+      "default": ""
+    },
+    {
+      "key": "quotaBridgeKey",
+      "type": "text",
+      "title": {
+        "zh": "LAN Bridge 只读密钥（仅无 agy 时回退使用）",
+        "en": "LAN Bridge Read-Only Access Key (fallback only)"
+      },
+      "default": ""
     }
   ]
 }

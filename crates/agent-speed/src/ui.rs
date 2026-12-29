@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 use agent_speed::metrics::{
     format_compact_tokens, format_speed, CapsuleSummary, DashboardSnapshot,
 };
+#[cfg(windows)]
+use agent_speed::quota::{format_quota_age, format_reset_countdown};
+use agent_speed::quota::QuotaSnapshot;
 use agent_speed::source::{HostConnectionState, LiveAgentNode, SpeedTier};
 
 /// 弹出面板逻辑宽度（DIP）。
@@ -776,6 +779,38 @@ pub struct PanelRenderDigest {
     pub today_cost_cents: i64,
     pub show_vehicle_tier: bool,
     pub show_cost: bool,
+    pub show_quota: bool,
+    pub quota_digest: u64,
+}
+
+fn compute_quota_digest(quota: Option<&QuotaSnapshot>, now_ms: i64) -> u64 {
+    let Some(q) = quota else {
+        return 0;
+    };
+    if q.groups.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |acc: &mut u64, v: u64| {
+        *acc ^= v;
+        *acc = acc.wrapping_mul(0x1000_0000_01b3);
+    };
+    mix(&mut h, q.source.len() as u64);
+    mix(&mut h, (now_ms.saturating_sub(q.fetched_at_ms) / 60_000) as u64);
+    for g in &q.groups {
+        for b in g.id.bytes() {
+            mix(&mut h, b as u64);
+        }
+        for bk in &g.buckets {
+            mix(&mut h, (bk.remaining_pct * 10.0).round() as u64);
+            let rem_min = bk
+                .reset_at_ms
+                .map(|t| (t.saturating_sub(now_ms) / 60_000).max(0) as u64)
+                .unwrap_or(u64::MAX);
+            mix(&mut h, rem_min);
+        }
+    }
+    h
 }
 
 impl PanelRenderDigest {
@@ -806,6 +841,12 @@ impl PanelRenderDigest {
             today_cost_cents: (s.today.cost_usd * 100.0).round() as i64,
             show_vehicle_tier: s.show_vehicle_tier,
             show_cost: s.show_cost,
+            show_quota: s.show_quota,
+            quota_digest: if s.show_quota {
+                compute_quota_digest(s.quota.as_ref(), s.now_ms)
+            } else {
+                0
+            },
         }
     }
 }
@@ -1039,9 +1080,14 @@ pub mod win_render {
             y += src_h + CARD_GAP;
         }
 
-        // 4. 主机卡片
+        // 4. 主机卡片（含底部双列共享账号额度区，方案 A）
         let host_rows = snap.hosts.len().max(1);
-        let host_h = 34.0 + host_rows as f32 * 28.0 + 6.0;
+        let has_quota_footer = snap.show_quota
+            && snap.quota.as_ref().is_some_and(|q| !q.groups.is_empty());
+        let host_h = 34.0
+            + host_rows as f32 * 28.0
+            + if has_quota_footer { 74.0 } else { 0.0 }
+            + 6.0;
         let host_rect = Rect::new(PAD_X, y - scroll, inner_w, host_h);
         draw_hosts_card(frame, host_rect, snap);
         y += host_h + CARD_GAP;
@@ -1797,6 +1843,169 @@ pub mod win_render {
             );
 
             ry += 28.0;
+        }
+
+        // 方案 A：同一账号共享额度双列区（嵌入主机卡片底部，零主机行重复）
+        if snap.show_quota {
+            if let Some(ref quota) = snap.quota {
+                if !quota.groups.is_empty() {
+                    draw_shared_quota_footer(frame, rect, ry, quota, snap.now_ms);
+                }
+            }
+        }
+    }
+
+    /// 在「主机」卡片底部绘制双列共享账号额度区（左 Gemini、右 Claude / GPT，各含 5h & 7d 语义进度条与重置倒计时）。
+    fn draw_shared_quota_footer(
+        frame: &mut PopupFrame<'_>,
+        card_rect: Rect,
+        top_y: f32,
+        quota: &QuotaSnapshot,
+        now_ms: i64,
+    ) {
+        let theme = frame.theme;
+        let qy = top_y + 3.0;
+        frame.canvas.line(
+            card_rect.x + 12.0,
+            qy,
+            card_rect.right() - 12.0,
+            qy,
+            theme.divider,
+            1.0,
+        );
+
+        let cols = quota.groups.len().min(2);
+        let inner_x = card_rect.x + 12.0;
+        let inner_w = card_rect.w - 24.0;
+        let mid_x = card_rect.x + card_rect.w * 0.5;
+        if cols == 2 {
+            frame.canvas.line(mid_x, qy + 9.0, mid_x, qy + 66.0, theme.divider, 1.0);
+        }
+
+        let src_tag = if quota.source == "lan-bridge" {
+            "bridge"
+        } else {
+            "agy"
+        };
+        let age_str = format!(
+            "{src_tag} · {}",
+            format_quota_age(quota.fetched_at_ms, now_ms)
+        );
+
+        for (ci, grp) in quota.groups.iter().take(2).enumerate() {
+            let (col_x, col_w) = if cols == 1 {
+                (inner_x, inner_w)
+            } else if ci == 0 {
+                (inner_x, (inner_w - 16.0) * 0.5)
+            } else {
+                (mid_x + 8.0, (inner_w - 16.0) * 0.5)
+            };
+
+            let dot_col = if grp.id == "gemini" {
+                rgb(0x389BFF)
+            } else if grp.id == "claude" {
+                rgb(0xD97757)
+            } else {
+                theme.accent
+            };
+
+            // 组标题行
+            let hdr_y = qy + 7.0;
+            frame.canvas.fill_circle(col_x + 3.5, hdr_y + 8.0, 2.8, dot_col);
+            let title_w = if ci + 1 == cols {
+                (col_w - 76.0).max(56.0)
+            } else {
+                col_w - 12.0
+            };
+            frame.canvas.text(
+                &grp.label,
+                Rect::new(col_x + 10.0, hdr_y, title_w, 16.0),
+                10.5,
+                true,
+                Align::Left,
+                theme.text_primary,
+            );
+            if ci + 1 == cols {
+                frame.canvas.text(
+                    &age_str,
+                    Rect::new(col_x + col_w - 72.0, hdr_y + 0.5, 72.0, 15.0),
+                    8.8,
+                    false,
+                    Align::Right,
+                    theme.text_muted,
+                );
+            }
+
+            // 最多两行时间窗（5h / 7d）
+            for (bi, bk) in grp.buckets.iter().take(2).enumerate() {
+                let row_y = qy + 24.0 + bi as f32 * 22.5;
+                let win_lbl = match bk.window.as_str() {
+                    "5h" => "5h",
+                    "weekly" | "7d" => "7d",
+                    other => other,
+                };
+                let pct = bk.remaining_pct.clamp(0.0, 100.0);
+                let pct_str = format!("{}%", pct.round() as i32);
+                let reset_str = format_reset_countdown(bk.reset_at_ms, now_ms, pct);
+
+                let bar_col = if pct > 50.0 {
+                    theme.green
+                } else if pct >= 20.0 {
+                    theme.amber
+                } else {
+                    theme.red
+                };
+                let pct_col = if pct > 50.0 {
+                    theme.text_primary
+                } else if pct >= 20.0 {
+                    theme.amber
+                } else {
+                    theme.red
+                };
+
+                frame.canvas.text(
+                    win_lbl,
+                    Rect::new(col_x, row_y, 18.0, 14.0),
+                    9.2,
+                    false,
+                    Align::Left,
+                    theme.text_muted,
+                );
+                frame.canvas.text_mono(
+                    &pct_str,
+                    Rect::new(col_x + 19.0, row_y - 0.5, 38.0, 14.5),
+                    10.2,
+                    true,
+                    Align::Left,
+                    pct_col,
+                );
+                frame.canvas.text(
+                    &reset_str,
+                    Rect::new(col_x + 56.0, row_y, (col_w - 56.0).max(24.0), 14.0),
+                    9.0,
+                    false,
+                    Align::Right,
+                    theme.text_muted,
+                );
+
+                // 3.5 DIP 细圆角语义进度条
+                let bar_y = row_y + 15.0;
+                let bar_h = 3.5;
+                let bar_rad = bar_h * 0.5;
+                frame.canvas.fill_round_rect(
+                    Rect::new(col_x, bar_y, col_w, bar_h),
+                    bar_rad,
+                    theme.track_bg,
+                );
+                let fill_w = col_w * (pct as f32 / 100.0);
+                if fill_w > 0.4 {
+                    frame.canvas.fill_round_rect(
+                        Rect::new(col_x, bar_y, fill_w.max(bar_h).min(col_w), bar_h),
+                        bar_rad,
+                        bar_col,
+                    );
+                }
+            }
         }
     }
 
