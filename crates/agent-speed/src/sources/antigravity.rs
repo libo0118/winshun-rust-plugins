@@ -2869,7 +2869,7 @@ mod tests {
 
     #[test]
     fn remote_tick_parses_probe_quota_payload_into_inbox() {
-        let line = r#"{"ok":true,"ts":1798509790052,"hb":true,"quota":{"source":"agy","host":"remote","fetched_at_ms":1798509789847,"groups":[{"id":"gemini","label":"Gemini","buckets":[{"window":"5h","remaining_pct":83.0,"reset_at_ms":1798515180000},{"window":"weekly","remaining_pct":96.0,"reset_at_ms":1798936159000}]},{"id":"claude","label":"Claude / GPT","buckets":[{"window":"5h","remaining_pct":100.0},{"window":"weekly","remaining_pct":34.0,"reset_at_ms":1798762875000}]}]}}"#;
+        let line = r#"{"ok":true,"ts":1798509790052,"hb":true,"quota":{"source":"agy","host":"remote","fetched_at_ms":1798509789847,"groups":[{"id":"gemini","label":"Gemini","buckets":[{"window":"5h","remaining_pct":83.0,"reset_at_ms":1798515180000},{"window":"weekly","remaining_pct":96.0,"reset_at_ms":1798936159000}]},{"id":"claude","label":"Claude","buckets":[{"window":"5h","remaining_pct":100.0},{"window":"weekly","remaining_pct":34.0,"reset_at_ms":1798762875000}]}]}}"#;
         let tick: RemoteTick = serde_json::from_str(line).expect("parse RemoteTick with quota");
         let inbox = Arc::new(Mutex::new(RemoteSharedInbox::default()));
         let catalog = ModelCatalog::new();

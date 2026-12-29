@@ -37,7 +37,7 @@ pub struct QuotaBucket {
 pub struct QuotaGroup {
     /// 规范化池 ID：`"gemini"` | `"claude"` | 其它。
     pub id: String,
-    /// 简洁展示名称（如 `"Gemini"` / `"Claude / GPT"`）。
+    /// 简洁展示名称（如 `"Gemini"` / `"Claude"`）。
     pub label: String,
     /// 按展示顺序排列的窗口列表（`5h` 在前，`weekly` 在后）。
     pub buckets: Vec<QuotaBucket>,
@@ -272,7 +272,7 @@ fn canonical_window(raw: &str) -> String {
 fn canonical_group(raw_id: &str, raw_name: &str) -> (String, String, u8) {
     let joined = format!("{} {}", raw_id, raw_name).to_ascii_lowercase();
     if joined.contains("claude") || joined.contains("3p") || joined.contains("gpt") || joined.contains("anthropic") {
-        ("claude".to_string(), "Claude / GPT".to_string(), 1)
+        ("claude".to_string(), "Claude".to_string(), 1)
     } else if joined.contains("gemini") || joined.contains("neon") || joined.contains("helium") {
         ("gemini".to_string(), "Gemini".to_string(), 0)
     } else {
@@ -733,7 +733,7 @@ mod tests {
         assert!((snap.groups[0].buckets[1].remaining_pct - 96.9).abs() < 0.05);
 
         assert_eq!(snap.groups[1].id, "claude");
-        assert_eq!(snap.groups[1].label, "Claude / GPT");
+        assert_eq!(snap.groups[1].label, "Claude");
         assert_eq!(snap.groups[1].buckets[0].window, "5h");
         assert!((snap.groups[1].buckets[0].remaining_pct - 100.0).abs() < 0.05);
         assert!(snap.groups[1].buckets[0].reset_at_ms.is_none());

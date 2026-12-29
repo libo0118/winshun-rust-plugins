@@ -1917,8 +1917,13 @@ pub mod win_render {
             } else {
                 col_w - 12.0
             };
+            let disp_label = if grp.id == "claude" {
+                "Claude"
+            } else {
+                grp.label.as_str()
+            };
             frame.canvas.text(
-                &grp.label,
+                disp_label,
                 Rect::new(col_x + 10.0, hdr_y, title_w, 16.0),
                 10.5,
                 true,
