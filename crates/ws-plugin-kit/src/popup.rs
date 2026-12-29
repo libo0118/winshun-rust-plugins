@@ -940,6 +940,8 @@ impl PopupInner {
                 hits: &mut scratch_hits,
             };
             (region_cb)(&mut frame, exact_clip);
+            // Re-draw overlay scrollbar inside clip so right-edge thumb never flickers against full paint()
+            frame.draw_scrollbar(self.content_height.get());
             // Re-stroke hairline window border inside clip so top rounded corners stay seamless
             canvas.stroke_round_rect(
                 Rect::new(0.5, 0.5, (dip_w - 1.0).max(1.0), (dip_h - 1.0).max(1.0)),

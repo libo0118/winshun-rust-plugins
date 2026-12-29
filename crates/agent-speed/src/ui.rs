@@ -86,6 +86,8 @@ pub struct PanelUiState {
     pub pedal_lift: f32,
     /// 平滑呼吸脉动时间（秒，用于 LED 前沿、尾焰脉动与粉色生成点呼吸光晕）
     pub anim_time: f32,
+    /// 外圈旋转彗星累计相位角（度，`0..360`，按帧增量积分，速率波动时绝不跳变或倒转）
+    pub comet_deg: f32,
     /// 上一次动画帧时间戳（隐藏后置 `None`，避免再次打开时相位跳变）
     #[cfg(windows)]
     pub last_anim_tick: Option<Instant>,
@@ -121,6 +123,7 @@ impl Default for PanelUiState {
             stand: 1.0,
             pedal_lift: 0.0,
             anim_time: 0.0,
+            comet_deg: 135.0,
             #[cfg(windows)]
             last_anim_tick: None,
         }
@@ -306,6 +309,10 @@ impl PanelUiState {
         self.anim_phase = (self.anim_phase + dt * omega) % wrap;
         self.anim_distance = (self.anim_distance + dt * dist_speed) % 100_000.0;
         self.anim_time = (self.anim_time + dt) % wrap;
+        if band > 0.02 {
+            let deg_per_sec = 72.0 + 180.0 * band;
+            self.comet_deg = (self.comet_deg + dt * deg_per_sec).rem_euclid(360.0);
+        }
     }
 
     /// 使用墙钟推进一帧动画并记录时间戳。
@@ -1255,7 +1262,7 @@ pub mod win_render {
 
         // 2. 36 格平头扇形 LED 方块 + 前缘辉光 + 外沿扫光弧 + 旋转彗星 + 4 档基准点
         let comet_deg = if arc_ratio > 0.02 {
-            Some((135.0 + anim_time * (72.0 + 180.0 * arc_ratio)) % 360.0)
+            Some(ui.comet_deg)
         } else {
             None
         };
@@ -3330,5 +3337,25 @@ mod tests {
         assert_eq!(format_vs_usual(-12), "比平常 -12%");
         assert_eq!(perf_score_color_hex(2156, false), 0x9333EA);
         assert_eq!(perf_score_color_hex(1250, true), 0x34D399);
+    }
+
+    #[test]
+    fn comet_phase_is_strictly_monotonic_under_speed_fluctuations() {
+        let mut st = PanelUiState::default();
+        st.anim_time = 240.0;
+        st.ensure_display_initialized(130.0, 2000.0);
+        let speeds = [130.0, 155.0, 110.0, 148.0, 95.0, 180.0, 125.0, 132.0];
+        let mut prev = st.comet_deg;
+        for step in 0..80 {
+            let tgt = speeds[step % speeds.len()];
+            st.advance_animation(1.0 / 60.0, tgt, 2000.0);
+            let delta = (st.comet_deg - prev).rem_euclid(360.0);
+            assert!(
+                delta > 0.5 && delta < 6.0,
+                "comet_deg jumped abnormally: prev={prev} next={} delta={delta}",
+                st.comet_deg
+            );
+            prev = st.comet_deg;
+        }
     }
 }
