@@ -552,6 +552,23 @@ impl DibSurface {
         }
     }
 
+    /// Ensure every pixel has `alpha >= min_alpha` (e.g. `1`) in the premultiplied BGRA DIB
+    /// so Win32 `UpdateLayeredWindow(..., ULW_ALPHA)` hit-tests the entire window rectangle
+    /// instead of treating transparent pixels as click-through.
+    pub fn ensure_min_alpha(&mut self, min_alpha: u8) {
+        if self.bits.is_null() || self.width <= 0 || self.height <= 0 || min_alpha == 0 {
+            return;
+        }
+        let byte_len = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4);
+        unsafe {
+            let _ = GdiFlush();
+            let slice = std::slice::from_raw_parts_mut(self.bits, byte_len);
+            crate::win32::clamp_bgra_min_alpha(slice, min_alpha);
+        }
+    }
+
     /// Commit this premultiplied BGRA surface to a `WS_EX_LAYERED` window via `UpdateLayeredWindow`.
     ///
     /// Pass `pos: Some((x, y))` to move & commit atomically, or `None` to keep current position.
@@ -3091,6 +3108,12 @@ impl DcCanvas {
     /// Commit the rendered premultiplied DIB to a `WS_EX_LAYERED` window.
     pub fn commit_layered(&self, hwnd: HWND, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
         commit_layered_dc(hwnd, self.surface.hdc(), Some((x, y)), w, h, 255)
+    }
+
+    /// Clamp all pixels in the backing premultiplied DIB to `alpha >= min_alpha` for full-rect
+    /// `WS_EX_LAYERED` hit-testing.
+    pub fn ensure_min_alpha(&mut self, min_alpha: u8) {
+        self.surface.ensure_min_alpha(min_alpha);
     }
 
     /// Commit the rendered premultiplied DIB without moving the window.

@@ -961,6 +961,25 @@ pub fn resolve_data_dir_with(
     base
 }
 
+
+/// Clamp every pixel's alpha channel in a premultiplied 32-bit BGRA buffer to at least
+/// `min_alpha`.
+///
+/// Used on `WS_EX_LAYERED` (`UpdateLayeredWindow(..., ULW_ALPHA)`) taskbar capsules so
+/// transparent idle backgrounds and top/bottom Fitts's-law margins (`alpha == 0`) remain
+/// 100% hit-testable (`alpha = 1`, ~0.39% opacity, visually indistinguishable) instead of
+/// passing mouse hover/clicks through to `Shell_TrayWnd`.
+pub fn clamp_bgra_min_alpha(bgra_bytes: &mut [u8], min_alpha: u8) {
+    if min_alpha == 0 {
+        return;
+    }
+    for px in bgra_bytes.chunks_exact_mut(4) {
+        if px[3] < min_alpha {
+            px[3] = min_alpha;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1122,5 +1141,24 @@ mod tests {
             p3,
             PathBuf::from("/local/app/WinShun/plugins/libo0118.cpe-traffic.data")
         );
+    }
+
+    #[test]
+    fn clamp_bgra_min_alpha_raises_transparent_pixels_without_altering_visible_ones() {
+        let mut buf = vec![
+            0, 0, 0, 0,       // fully transparent -> alpha raised to 1
+            10, 20, 30, 128,  // visible premultiplied pixel -> untouched
+            5, 5, 5, 1,       // already at floor -> untouched
+            0, 0, 0, 0,       // trailing transparent -> alpha raised to 1
+        ];
+        clamp_bgra_min_alpha(&mut buf, 1);
+        assert_eq!(
+            buf,
+            vec![0, 0, 0, 1, 10, 20, 30, 128, 5, 5, 5, 1, 0, 0, 0, 1]
+        );
+
+        let mut untouched = vec![0, 0, 0, 0];
+        clamp_bgra_min_alpha(&mut untouched, 0);
+        assert_eq!(untouched, vec![0, 0, 0, 0]);
     }
 }

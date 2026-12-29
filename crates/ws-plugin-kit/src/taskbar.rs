@@ -746,7 +746,7 @@ impl CapsuleInner {
         let res = dc.render(&self.ctx, phys_w, phys_h, dpi, |c| {
             let w = c.width();
             let h = c.height();
-            let pill_h = (h - 10.0).clamp(24.0, h - 4.0);
+            let pill_h = (h - 8.0).clamp(24.0, h - 4.0);
             let pill_y = (h - pill_h) * 0.5;
             let pill = Rect::new(1.0, pill_y, (w - 2.0).max(1.0), pill_h);
             let rad = 7.5_f32.min(pill_h * 0.5);
@@ -897,6 +897,10 @@ impl CapsuleInner {
             }
         });
         if res.is_ok() {
+            // Guarantee every pixel across the full taskbar-height capsule (including top/bottom
+            // Fitts's-law margins and transparent idle pills) has alpha >= 1 so Win32
+            // `UpdateLayeredWindow(..., ULW_ALPHA)` never treats the capsule as click-through.
+            dc.ensure_min_alpha(1);
             let _ = dc.commit_layered_in_place(hwnd, 255);
         }
     }
