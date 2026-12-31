@@ -209,6 +209,15 @@
         "en": "LAN Bridge Read-Only Access Key (fallback only)"
       },
       "default": ""
+    },
+    {
+      "key": "autoTaskbarCombine",
+      "type": "bool",
+      "title": {
+        "zh": "按显示器自动切换任务栏合并（4K 外接屏不合并 / 笔记本始终合并）",
+        "en": "Auto-switch Win11 taskbar combine (Never on 4K / Always on laptop)"
+      },
+      "default": false
     }
   ]
 }

@@ -47,6 +47,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::d2d::{rgb, rgba, with_alpha, Align, D2dContext, DcCanvas, Rect, Theme};
+use crate::win32::{
+    decide_taskbar_dock_side, sync_taskbar_combine_for_display, taskbar_is_centered,
+    taskbar_widgets_enabled, TaskbarDockSide,
+};
 
 const WM_APP_WAKE: u32 = WM_APP + 0x10;
 const WM_APP_QUIT: u32 = WM_APP + 0x11;
@@ -157,6 +161,9 @@ struct CapsuleInner {
     last_rect: Cell<(i32, i32, i32, i32)>, // (x, y, w, h) in Shell_TrayWnd client coords
     known_obstacles: RefCell<Vec<(HWND, String)>>,
     known_siblings: RefCell<Vec<(HWND, String)>>,
+    dock_side: Cell<TaskbarDockSide>,
+    auto_combine: Cell<bool>,
+    last_display_sig: Cell<(i32, u32)>,
     state: RefCell<CapsuleState>,
     callbacks: RefCell<TaskbarCallbacks>,
     queue: Arc<Mutex<VecDeque<Box<dyn FnOnce() + Send>>>>,
@@ -209,6 +216,9 @@ impl TaskbarCapsule {
             last_rect: Cell::new((-1, -1, 0, 0)),
             known_obstacles: RefCell::new(Vec::new()),
             known_siblings: RefCell::new(Vec::new()),
+            dock_side: Cell::new(TaskbarDockSide::Right),
+            auto_combine: Cell::new(false),
+            last_display_sig: Cell::new((0, 0)),
             state: RefCell::new(CapsuleState::default()),
             callbacks: RefCell::new(callbacks),
             queue,
@@ -261,7 +271,7 @@ impl TaskbarCapsule {
             self.inner.last_rect.set((-1, -1, 0, 0));
             let tray = self.inner.tray_hwnd.get();
             if !tray.is_invalid() {
-                self.inner.notify_left_siblings(tray);
+                self.inner.notify_dependent_siblings(tray, self.inner.dock_side.get(), true);
             }
         } else {
             self.inner.ensure_attached_and_layout(true);
@@ -279,6 +289,24 @@ impl TaskbarCapsule {
         }
         if self.inner.visible.get() {
             self.inner.ensure_attached_and_layout(true);
+        }
+    }
+
+    /// Opt-in automatic Win11 taskbar combine-level toggling (`2` on 4K/wide, `0` on laptop).
+    pub fn set_auto_taskbar_combine(&self, enabled: bool) {
+        let changed = self.inner.auto_combine.replace(enabled) != enabled;
+        if enabled && changed {
+            self.inner.last_display_sig.set((0, 0));
+            if self.inner.visible.get() {
+                self.inner.ensure_attached_and_layout(false);
+            } else if let Ok(tray) = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) } {
+                let mut rc = RECT::default();
+                if unsafe { GetClientRect(tray, &mut rc) }.is_ok() {
+                    let dpi = unsafe { GetDpiForWindow(tray) }.max(96);
+                    self.inner.last_display_sig.set((rc.right, dpi));
+                    let _ = sync_taskbar_combine_for_display(rc.right, dpi);
+                }
+            }
         }
     }
 
@@ -520,33 +548,47 @@ impl CapsuleInner {
         let tray_h = tray_client.bottom.max((32.0 * scale).round() as i32);
         let gap = ((4.0 * scale).round() as i32).max(4);
 
+        // Optional display-adaptive Win11 taskbar combine level (4K wide -> Never, laptop -> Always)
+        if self.auto_combine.get() {
+            let sig = (tray_client.right, dpi);
+            if self.last_display_sig.replace(sig) != sig {
+                let _ = sync_taskbar_combine_for_display(tray_client.right, dpi);
+            }
+        }
+
         let logical_w = self.compute_logical_width();
         let mut phys_w = (logical_w * scale).ceil() as i32;
 
         // Right anchor = TrayNotifyWnd.left - gap
-        let mut right = tray_client.right - gap;
+        let mut notify_left = tray_client.right;
         if let Ok(notify_hwnd) = unsafe { FindWindowExW(Some(tray), None, w!("TrayNotifyWnd"), None) }
         {
             if let Some(nr) = child_rect_in_tray(tray, notify_hwnd) {
-                right = nr.left - gap;
+                notify_left = nr.left;
             }
         }
 
-        // Left boundary = ReBarWindow32.right + gap
-        let mut left_limit = gap;
+        // Legacy left boundary = ReBarWindow32.right
+        let mut rebar_right = 0;
         if let Ok(rebar_hwnd) = unsafe { FindWindowExW(Some(tray), None, w!("ReBarWindow32"), None) }
         {
             if let Some(rr) = child_rect_in_tray(tray, rebar_hwnd) {
-                left_limit = rr.right + gap;
+                rebar_right = rr.right;
             }
         }
 
-        // Collect right-side sibling obstacles (AgentSpeed + lexicographically greater WinShun widgets).
+        // Start button rect (gives exact left edge of Win11 centered taskbar icon strip)
+        let start_left = unsafe { FindWindowExW(Some(tray), None, w!("Start"), None) }
+            .ok()
+            .and_then(|sh| child_rect_in_tray(tray, sh))
+            .map(|sr| sr.left);
+
+        // Collect all visible sibling widgets (`WinShun.TaskbarWidget.*` + `AgentSpeed.TaskbarWidget`).
         // On Win11 26H2, opening Quick Settings (Win+A) causes `GetWindow(tray, GW_CHILD)` to return
         // NULL, while `FindWindowExW(tray, None, class_name, None)` still succeeds. We detect
-        // suppressed enumeration (`!saw_self`) and fall back to probing cached obstacles via
-        // `FindWindowExW` (and never blindly jump if enumeration failed with zero known obstacles).
+        // suppressed enumeration (`!saw_self`) and probe cached siblings/obstacles via `FindWindowExW`.
         let mut obstacles: Vec<(i32, i32)> = Vec::new();
+        let mut visible_siblings: Vec<(String, i32, i32)> = Vec::new(); // (cls, left, right)
         let mut fresh_obstacles: Vec<(HWND, String)> = Vec::new();
         let mut fresh_siblings: Vec<(HWND, String)> = Vec::new();
         let mut saw_self = false;
@@ -559,14 +601,19 @@ impl CapsuleInner {
                 let len = unsafe { GetClassNameW(c, &mut name_buf) } as usize;
                 if len > 0 {
                     let cls = String::from_utf16_lossy(&name_buf[..len]);
-                    if cls.starts_with("WinShun.TaskbarWidget.") {
+                    let is_ws = cls.starts_with("WinShun.TaskbarWidget.");
+                    let is_obs = is_obstacle_class(&cls, &self.class_name);
+                    if is_ws {
                         fresh_siblings.push((c, cls.clone()));
                     }
-                    if is_obstacle_class(&cls, &self.class_name) {
-                        fresh_obstacles.push((c, cls));
-                        if unsafe { IsWindowVisible(c).as_bool() } {
-                            if let Some(cr) = child_rect_in_tray(tray, c) {
-                                if cr.right > cr.left {
+                    if is_obs {
+                        fresh_obstacles.push((c, cls.clone()));
+                    }
+                    if (is_ws || is_obs) && unsafe { IsWindowVisible(c).as_bool() } {
+                        if let Some(cr) = child_rect_in_tray(tray, c) {
+                            if cr.right > cr.left {
+                                visible_siblings.push((cls.clone(), cr.left, cr.right));
+                                if is_obs {
                                     obstacles.push((cr.left, cr.right));
                                 }
                             }
@@ -581,38 +628,42 @@ impl CapsuleInner {
             *self.known_obstacles.borrow_mut() = fresh_obstacles;
             *self.known_siblings.borrow_mut() = fresh_siblings;
         } else {
-            // Child enumeration suppressed (e.g. Win11 Quick Settings flyout open):
-            // query live rects of cached obstacles via `FindWindowExW` (plus AgentSpeed).
-            let mut probe_list = self.known_obstacles.borrow().clone();
+            let mut probe_list = self.known_siblings.borrow().clone();
+            for (oh, ocls) in self.known_obstacles.borrow().iter() {
+                if !probe_list.iter().any(|(_, c)| c == ocls) {
+                    probe_list.push((*oh, ocls.clone()));
+                }
+            }
             if !probe_list
                 .iter()
-                .any(|(_, cls)| cls == "AgentSpeed.TaskbarWidget")
+                .any(|(_, c)| c == "AgentSpeed.TaskbarWidget")
             {
                 probe_list.push((HWND::default(), "AgentSpeed.TaskbarWidget".to_string()));
             }
             let mut refreshed_obstacles: Vec<(HWND, String)> = Vec::new();
             for (cached_hwnd, cls) in probe_list {
-                let cls_w = HSTRING::from(&cls);
-                let live = unsafe {
-                    FindWindowExW(Some(tray), None, PCWSTR(cls_w.as_ptr()), None)
-                }
-                .ok()
-                .filter(|h| !h.is_invalid())
-                .or_else(|| {
-                    if !cached_hwnd.is_invalid()
-                        && unsafe { IsWindow(Some(cached_hwnd)).as_bool() }
-                    {
-                        Some(cached_hwnd)
-                    } else {
-                        None
+                let found = if !cached_hwnd.is_invalid()
+                    && unsafe { IsWindow(Some(cached_hwnd)).as_bool() }
+                {
+                    Some(cached_hwnd)
+                } else {
+                    let cls_w = HSTRING::from(&cls);
+                    unsafe { FindWindowExW(Some(tray), None, PCWSTR(cls_w.as_ptr()), None) }
+                        .ok()
+                        .filter(|h| !h.is_invalid())
+                };
+                if let Some(h) = found {
+                    let is_obs = is_obstacle_class(&cls, &self.class_name);
+                    if is_obs {
+                        refreshed_obstacles.push((h, cls.clone()));
                     }
-                });
-                if let Some(obs_hwnd) = live {
-                    refreshed_obstacles.push((obs_hwnd, cls));
-                    if unsafe { IsWindowVisible(obs_hwnd).as_bool() } {
-                        if let Some(cr) = child_rect_in_tray(tray, obs_hwnd) {
+                    if unsafe { IsWindowVisible(h).as_bool() } {
+                        if let Some(cr) = child_rect_in_tray(tray, h) {
                             if cr.right > cr.left {
-                                obstacles.push((cr.left, cr.right));
+                                visible_siblings.push((cls.clone(), cr.left, cr.right));
+                                if is_obs {
+                                    obstacles.push((cr.left, cr.right));
+                                }
                             }
                         }
                     }
@@ -621,45 +672,103 @@ impl CapsuleInner {
             if !refreshed_obstacles.is_empty() {
                 *self.known_obstacles.borrow_mut() = refreshed_obstacles;
             }
-            // If enumeration was suppressed AND we found no obstacles yet, freeze ONLY our
-            // right edge (`prev.0 + prev.2`) so we never jump right into an unseen sibling,
-            // while still allowing `phys_w` to grow leftward for wider text (zero truncation).
-            let prev = self.last_rect.get();
-            if obstacles.is_empty() && prev.2 > 0 && prev.3 > 0 {
-                let prev_right = prev.0 + prev.2;
-                if prev_right > left_limit && prev_right < right {
-                    right = prev_right;
-                }
-            }
-        }
-        obstacles.sort_by(|a, b| b.1.cmp(&a.1));
-
-        // Deterministic left-shift avoidance:
-        // Every right-priority obstacle (`AgentSpeed.TaskbarWidget` or lexicographically
-        // greater `WinShun.TaskbarWidget.*`) strictly owns the space to our right, so we
-        // always stay to the left of its left edge (preventing slot inversion after restarts).
-        for &(ol, or) in &obstacles {
-            if or > left_limit && ol < tray_client.right {
-                if right > ol - gap {
-                    right = ol - gap;
-                }
-            }
         }
 
-        let avail = right - left_limit;
+        // Combined width of all visible WinShun / AgentSpeed widgets so every process agrees
+        // deterministically on Right vs Left docking (never splitting the pair across both sides).
+        let mut total_widgets_w = phys_w;
+        for &(_, sl, sr) in &visible_siblings {
+            total_widgets_w += (sr - sl) + gap;
+        }
+
+        let any_sibling_on_left = start_left.is_some_and(|sl| {
+            visible_siblings
+                .iter()
+                .any(|(_, s_left, _)| *s_left < sl)
+        });
+        let already_left = self.dock_side.get() == TaskbarDockSide::Left || any_sibling_on_left;
+
+        let (dock_side, left_origin, center_right) = decide_taskbar_dock_side(
+            tray_client.right,
+            notify_left,
+            rebar_right,
+            start_left,
+            taskbar_is_centered(),
+            taskbar_widgets_enabled(),
+            scale,
+            gap,
+            total_widgets_w,
+            already_left,
+        );
+        let side_changed = self.dock_side.replace(dock_side) != dock_side;
+
         let min_w = (36.0 * scale).round() as i32;
-        if avail < min_w {
-            // Insufficient horizontal space; hide temporarily without changing desired `visible`
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+        let (x, y) = match dock_side {
+            TaskbarDockSide::Left => {
+                // Narrow centered taskbar (e.g. laptop screen): dock cleanly in the empty space
+                // to the left of `Start`, preserving left-to-right `10_cpe`, `20_agy` order.
+                let mut x_pos = left_origin;
+                let mut left_peers: Vec<(String, i32)> = visible_siblings
+                    .iter()
+                    .filter(|(cls, _, _)| {
+                        cls.starts_with("WinShun.TaskbarWidget.")
+                            && cls.as_str() < self.class_name.as_str()
+                    })
+                    .map(|(cls, sl, sr)| (cls.clone(), sr - sl))
+                    .collect();
+                left_peers.sort_by(|a, b| a.0.cmp(&b.0));
+                for (_, pw) in left_peers {
+                    x_pos += pw + gap;
+                }
+                let right_limit = start_left.unwrap_or(tray_client.right / 2) - gap;
+                let avail = right_limit - x_pos;
+                if avail < min_w {
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    return;
+                }
+                if phys_w > avail {
+                    phys_w = avail;
+                }
+                (x_pos, 0)
             }
-            return;
-        }
-        if phys_w > avail {
-            phys_w = avail;
-        }
-        let x = right - phys_w;
-        let y = 0;
+            TaskbarDockSide::Right => {
+                let mut right = notify_left - gap;
+                let left_limit = (center_right + gap).max(gap);
+
+                if !saw_self {
+                    let prev = self.last_rect.get();
+                    if obstacles.is_empty() && prev.2 > 0 && prev.3 > 0 {
+                        let prev_right = prev.0 + prev.2;
+                        if prev_right > left_limit && prev_right < right {
+                            right = prev_right;
+                        }
+                    }
+                }
+                obstacles.sort_by(|a, b| b.1.cmp(&a.1));
+
+                for &(ol, or) in &obstacles {
+                    if or > left_limit && ol < tray_client.right {
+                        if right > ol - gap {
+                            right = ol - gap;
+                        }
+                    }
+                }
+
+                let avail = right - left_limit;
+                if avail < min_w {
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    return;
+                }
+                if phys_w > avail {
+                    phys_w = avail;
+                }
+                (right - phys_w, 0)
+            }
+        };
 
         let new_rect = (x, y, phys_w, tray_h);
         let moved_or_resized = self.last_rect.get() != new_rect;
@@ -695,8 +804,8 @@ impl CapsuleInner {
             }
         }
 
-        if moved_or_resized {
-            self.notify_left_siblings(tray);
+        if moved_or_resized || side_changed {
+            self.notify_dependent_siblings(tray, dock_side, side_changed);
         }
 
         if force_paint || moved_or_resized || dpi_changed {
@@ -704,15 +813,23 @@ impl CapsuleInner {
         }
     }
 
-    /// Asynchronously notify strictly left-side siblings (`cls < self.class_name`) so they
-    /// reposition within `<1ms` when our width/position/visibility changes (acyclic DAG order).
-    fn notify_left_siblings(&self, tray: HWND) {
+    /// Asynchronously notify dependent siblings (`cls < self` on Right dock, `cls > self` on
+    /// Left dock, or all on side flip) so paired capsules reposition within `<1ms` (acyclic DAG).
+    fn notify_dependent_siblings(&self, tray: HWND, dock_side: TaskbarDockSide, side_changed: bool) {
         if self.relayout_msg == 0 {
             return;
         }
         let siblings = self.known_siblings.borrow().clone();
         for (cached_hwnd, cls) in siblings {
-            if cls.as_str() >= self.class_name.as_str() {
+            let should_notify = if side_changed {
+                cls.as_str() != self.class_name.as_str()
+            } else {
+                match dock_side {
+                    TaskbarDockSide::Right => cls.as_str() < self.class_name.as_str(),
+                    TaskbarDockSide::Left => cls.as_str() > self.class_name.as_str(),
+                }
+            };
+            if !should_notify {
                 continue;
             }
             let target = if !cached_hwnd.is_invalid()
@@ -1052,20 +1169,34 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
-            let should_check = if lparam.0 == 0 {
-                true
+            let s = if lparam.0 == 0 {
+                String::new()
             } else {
-                let s = PCWSTR(lparam.0 as *const u16).to_string().unwrap_or_default();
-                s.is_empty() || s.eq_ignore_ascii_case("ImmersiveColorSet")
+                PCWSTR(lparam.0 as *const u16).to_string().unwrap_or_default()
             };
-            if should_check {
+            if s.is_empty() || s.eq_ignore_ascii_case("ImmersiveColorSet") {
                 inner.handle_theme_change();
+            }
+            if s.is_empty() || s.eq_ignore_ascii_case("TraySettings") {
+                if inner.visible.get() {
+                    inner.ensure_attached_and_layout(false);
+                }
             }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            inner.last_display_sig.set((0, 0));
             if inner.visible.get() {
                 inner.ensure_attached_and_layout(true);
+            } else if inner.auto_combine.get() {
+                if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
+                    let mut rc = RECT::default();
+                    if GetClientRect(tray, &mut rc).is_ok() {
+                        let dpi = GetDpiForWindow(tray).max(96);
+                        inner.last_display_sig.set((rc.right, dpi));
+                        let _ = sync_taskbar_combine_for_display(rc.right, dpi);
+                    }
+                }
             }
             LRESULT(0)
         }

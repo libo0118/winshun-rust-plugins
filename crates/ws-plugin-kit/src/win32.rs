@@ -1030,6 +1030,213 @@ pub fn clamp_bgra_min_alpha(bgra_bytes: &mut [u8], min_alpha: u8) {
     }
 }
 
+
+/// Which horizontal side of the Win11 taskbar our capsule group should dock onto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskbarDockSide {
+    /// Right-anchored beside `TrayNotifyWnd` (default on wide screens & left-aligned taskbars).
+    Right,
+    /// Left-anchored in the empty space left of centered icons (narrow laptop centered taskbar).
+    Left,
+}
+
+/// Pure geometric decision for choosing [`TaskbarDockSide::Right`] vs [`TaskbarDockSide::Left`]
+/// deterministically across independent WinShun taskbar plugin processes.
+///
+/// Returns `(dock_side, left_origin_px, center_right_px)`.
+pub fn decide_taskbar_dock_side(
+    tray_w: i32,
+    notify_left: i32,
+    rebar_right: i32,
+    start_left: Option<i32>,
+    centered_taskbar: bool,
+    widgets_enabled: bool,
+    scale: f32,
+    gap: i32,
+    total_widgets_w: i32,
+    already_left: bool,
+) -> (TaskbarDockSide, i32, i32) {
+    let left_origin = if widgets_enabled {
+        (160.0 * scale).round() as i32
+    } else {
+        (10.0 * scale).round() as i32
+    };
+    let is_centered = centered_taskbar
+        && start_left.is_some_and(|sl| sl > (80.0 * scale).round() as i32);
+    if !is_centered {
+        return (TaskbarDockSide::Right, left_origin, rebar_right);
+    }
+
+    let sl = start_left.unwrap_or(0);
+    // Win11 centers the icon strip symmetrically around `tray_w / 2`, so its right edge
+    // mirrors `Start.left` across the taskbar midpoint.
+    let center_right = (tray_w - sl).max(rebar_right);
+    let right_avail = notify_left - center_right - gap * 2;
+    let left_avail = sl - left_origin - gap;
+    // Small hysteresis prevents width changes (e.g. "0 tok/s" <-> "1.74k tok/s") from
+    // flipping between Left and Right when `right_avail` sits right on the boundary.
+    let hysteresis = if already_left {
+        (24.0 * scale).round() as i32
+    } else {
+        0
+    };
+
+    if right_avail < total_widgets_w + hysteresis && left_avail >= total_widgets_w {
+        (TaskbarDockSide::Left, left_origin, center_right)
+    } else {
+        (TaskbarDockSide::Right, left_origin, center_right)
+    }
+}
+
+/// Compute desired Windows 11 `TaskbarGlomLevel` (`0` = always combine, `2` = never combine)
+/// from the primary taskbar's physical width and DPI:
+/// - External 4K / wide display (`phys_w >= 3200` or logical width `>= 1700 DIP`) -> `2` (never combine);
+/// - Built-in laptop / narrower display -> `0` (always combine).
+pub fn desired_taskbar_combine_level(phys_w: i32, dpi: u32) -> u32 {
+    let scale = dpi.max(96) as f32 / 96.0;
+    let dip_w = phys_w as f32 / scale;
+    if phys_w >= 3200 || dip_w >= 1700.0 {
+        2
+    } else {
+        0
+    }
+}
+
+/// Read a `REG_DWORD` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced`.
+#[cfg(windows)]
+pub fn read_explorer_advanced_dword(name: &str) -> Option<u32> {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+        REG_VALUE_TYPE,
+    };
+
+    let mut hkey = HKEY::default();
+    let ok = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if ok.is_err() {
+        return None;
+    }
+    let val_w = HSTRING::from(name);
+    let mut val_type = REG_VALUE_TYPE(0);
+    let mut data: u32 = 0;
+    let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
+    let res = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(&mut data as *mut u32 as *mut u8),
+            Some(&mut data_len),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if res.is_ok() && val_type == REG_DWORD {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn read_explorer_advanced_dword(_name: &str) -> Option<u32> {
+    None
+}
+
+/// Returns `true` when Windows 11 taskbar alignment is centered (`TaskbarAl != 0`, default `true`).
+pub fn taskbar_is_centered() -> bool {
+    read_explorer_advanced_dword("TaskbarAl")
+        .map(|v| v != 0)
+        .unwrap_or(true)
+}
+
+/// Returns `true` when the Windows 11 far-left Widgets button is enabled (`TaskbarDa == 1`).
+pub fn taskbar_widgets_enabled() -> bool {
+    read_explorer_advanced_dword("TaskbarDa") == Some(1)
+}
+
+/// Update `TaskbarGlomLevel` (`0` = always combine on laptop, `2` = never combine on 4K/wide)
+/// and broadcast `WM_SETTINGCHANGE("TraySettings")` asynchronously on a background thread so
+/// Win11 updates live without restarting `explorer.exe` or blocking the UI WndProc.
+///
+/// Returns `true` if the value actually changed and a live broadcast was scheduled.
+#[cfg(windows)]
+pub fn sync_taskbar_combine_for_display(phys_w: i32, dpi: u32) -> bool {
+    if phys_w <= 0 {
+        return false;
+    }
+    let want = desired_taskbar_combine_level(phys_w, dpi);
+    if read_explorer_advanced_dword("TaskbarGlomLevel") == Some(want) {
+        return false;
+    }
+    let _ = std::thread::Builder::new()
+        .name("ws-taskbar-combine".to_string())
+        .spawn(move || {
+            use windows::core::{w, PCWSTR};
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::System::Registry::{
+                RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+                KEY_SET_VALUE, REG_DWORD,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+            };
+
+            let mut hkey = HKEY::default();
+            if unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
+                    Some(0),
+                    KEY_SET_VALUE,
+                    &mut hkey,
+                )
+            }
+            .is_ok()
+            {
+                let bytes = want.to_le_bytes();
+                let set_ok = unsafe {
+                    RegSetValueExW(hkey, w!("TaskbarGlomLevel"), Some(0), REG_DWORD, Some(&bytes))
+                }
+                .is_ok();
+                unsafe {
+                    let _ = RegCloseKey(hkey);
+                }
+                if set_ok {
+                    let param = w!("TraySettings");
+                    let mut _out: usize = 0;
+                    unsafe {
+                        let _ = SendMessageTimeoutW(
+                            HWND_BROADCAST,
+                            WM_SETTINGCHANGE,
+                            WPARAM(0),
+                            LPARAM(PCWSTR(param.as_ptr()).0 as isize),
+                            SMTO_ABORTIFHUNG,
+                            1000,
+                            Some(&mut _out),
+                        );
+                    }
+                }
+            }
+        });
+    true
+}
+
+#[cfg(not(windows))]
+pub fn sync_taskbar_combine_for_display(_phys_w: i32, _dpi: u32) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1210,5 +1417,65 @@ mod tests {
         let mut untouched = vec![0, 0, 0, 0];
         clamp_bgra_min_alpha(&mut untouched, 0);
         assert_eq!(untouched, vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dock_side_moves_left_on_narrow_centered_laptop_and_stays_right_on_4k_or_left_align() {
+        // 1. Laptop 2560x1600 @ 200% (1280 DIP), centered icons (Start.left = 463 DIP -> phys 926),
+        //    TrayNotifyWnd.left = 896 DIP (phys 1792), 2 widgets total = 192 DIP (phys 384).
+        let (side, left_origin, center_right) = decide_taskbar_dock_side(
+            2560, 1792, 1280, Some(926), true, false, 2.0, 8, 384, false,
+        );
+        assert_eq!(side, TaskbarDockSide::Left);
+        assert_eq!(left_origin, 20);
+        assert_eq!(center_right, 1634);
+
+        // 2. External 4K 3840x2160 @ 175% (2194 DIP), centered (Start.left = 748 DIP -> phys 1309),
+        //    TrayNotifyWnd.left = 1820 DIP (phys 3185), 2 widgets total = 192 DIP (phys 336).
+        let (side_4k, _, _) = decide_taskbar_dock_side(
+            3840, 3185, 1703, Some(1309), true, false, 1.75, 7, 336, false,
+        );
+        assert_eq!(side_4k, TaskbarDockSide::Right);
+
+        // 3. Left-aligned taskbar (TaskbarAl=0): always Right.
+        let (side_left_al, _, _) = decide_taskbar_dock_side(
+            2560, 1792, 1280, Some(0), false, false, 2.0, 8, 384, false,
+        );
+        assert_eq!(side_left_al, TaskbarDockSide::Right);
+
+        // 4. Widgets enabled (TaskbarDa=1) on laptop: left_origin reserves 160 DIP (320 px),
+        //    still fits 384 px inside 926 - 320 - 8 = 598 px!
+        let (side_w, origin_w, _) = decide_taskbar_dock_side(
+            2560, 1792, 1280, Some(926), true, true, 2.0, 8, 384, false,
+        );
+        assert_eq!(side_w, TaskbarDockSide::Left);
+        assert_eq!(origin_w, 320);
+
+        // 5. Boundary hysteresis: when right_avail sits just above total_widgets_w (within 24 DIP),
+        //    stay Left if already_left=true, stay Right if already_left=false.
+        //    tray=2560, start=1040 -> center_right=1520, notify=1936 -> right_avail = 416 - 16 = 400.
+        //    total_widgets_w = 384 -> right_avail (400) >= 384, < 384 + 48 (432).
+        let (h_right, _, _) = decide_taskbar_dock_side(
+            2560, 1936, 1280, Some(1040), true, false, 2.0, 8, 384, false,
+        );
+        let (h_left, _, _) = decide_taskbar_dock_side(
+            2560, 1936, 1280, Some(1040), true, false, 2.0, 8, 384, true,
+        );
+        assert_eq!(h_right, TaskbarDockSide::Right);
+        assert_eq!(h_left, TaskbarDockSide::Left);
+    }
+
+    #[test]
+    fn desired_taskbar_combine_level_distinguishes_4k_from_laptop() {
+        // Laptop 2560x1600 @ 200% (1280 DIP) -> Always combine (0)
+        assert_eq!(desired_taskbar_combine_level(2560, 192), 0);
+        // External 4K 3840x2160 @ 175% (2194 DIP) -> Never combine (2)
+        assert_eq!(desired_taskbar_combine_level(3840, 168), 2);
+        // 4K @ 200% (1920 DIP) -> Never combine (2)
+        assert_eq!(desired_taskbar_combine_level(3840, 192), 2);
+        // 1920x1080 @ 100% (1920 DIP) -> Never combine (2)
+        assert_eq!(desired_taskbar_combine_level(1920, 96), 2);
+        // 1920x1080 @ 125% (1536 DIP) -> Always combine (0)
+        assert_eq!(desired_taskbar_combine_level(1920, 120), 0);
     }
 }

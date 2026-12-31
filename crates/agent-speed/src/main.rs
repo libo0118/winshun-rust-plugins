@@ -52,6 +52,7 @@ struct RuntimeConfig {
     remote_hosts: Vec<String>,
     quota_bridge_url: String,
     quota_bridge_key: String,
+    auto_taskbar_combine: bool,
     version: u64,
 }
 
@@ -62,6 +63,7 @@ impl Default for RuntimeConfig {
             remote_hosts: Vec::new(),
             quota_bridge_url: String::new(),
             quota_bridge_key: String::new(),
+            auto_taskbar_combine: false,
             version: 0,
         }
     }
@@ -80,6 +82,9 @@ impl RuntimeConfig {
         }
         if let Some(raw) = settings.get("quotaBridgeKey").and_then(|v| v.as_str()) {
             self.quota_bridge_key = raw.trim().to_string();
+        }
+        if let Some(v) = settings.get("autoTaskbarCombine").and_then(|v| v.as_bool()) {
+            self.auto_taskbar_combine = v;
         }
         self.version = self.version.wrapping_add(1);
     }
@@ -300,6 +305,19 @@ impl SharedApp {
         }
         #[cfg(not(windows))]
         let _ = dark;
+    }
+
+    fn apply_auto_taskbar_combine(&self, enabled: bool) {
+        #[cfg(windows)]
+        {
+            if let Ok(guard) = self.ui_bridge.lock() {
+                if let Some(ref b) = *guard {
+                    b.set_auto_combine(enabled);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = enabled;
     }
 
     fn start_collector_once(self: &Arc<Self>) {
@@ -689,9 +707,13 @@ impl AgentSpeedRpcHandler {
 
 impl PluginHandler for AgentSpeedRpcHandler {
     fn on_initialize(&mut self, params: InitializeParams, _sender: &RpcSender) -> InitializeResult {
-        if let Ok(mut cfg) = self.shared.config.lock() {
+        let auto_combine = if let Ok(mut cfg) = self.shared.config.lock() {
             cfg.apply_settings(&params.settings, self.shared.disable_remote);
-        }
+            cfg.auto_taskbar_combine
+        } else {
+            false
+        };
+        self.shared.apply_auto_taskbar_combine(auto_combine);
         if let Some(dark) = params.appearance.as_ref().and_then(|a| a.is_dark()) {
             self.shared.apply_theme_override(dark);
         }
@@ -749,9 +771,13 @@ impl PluginHandler for AgentSpeedRpcHandler {
     }
 
     fn on_settings_changed(&mut self, settings: Value, _sender: &RpcSender) {
-        if let Ok(mut cfg) = self.shared.config.lock() {
+        let auto_combine = if let Ok(mut cfg) = self.shared.config.lock() {
             cfg.apply_settings(&settings, self.shared.disable_remote);
-        }
+            cfg.auto_taskbar_combine
+        } else {
+            false
+        };
+        self.shared.apply_auto_taskbar_combine(auto_combine);
         self.shared.notify_quota();
         self.shared.request_immediate_poll();
     }
@@ -1132,6 +1158,7 @@ mod win_app {
         AnimTick,
         ShowPanel,
         SetTheme(bool),
+        SetAutoCombine(bool),
     }
 
     impl UiBridge {
@@ -1155,6 +1182,11 @@ mod win_app {
 
         pub fn set_theme(&self, dark: bool) {
             let _ = self.tx.send(UiCmd::SetTheme(dark));
+            self.dispatcher.post(invoke_ui_drain);
+        }
+
+        pub fn set_auto_combine(&self, enabled: bool) {
+            let _ = self.tx.send(UiCmd::SetAutoCombine(enabled));
             self.dispatcher.post(invoke_ui_drain);
         }
 
@@ -1460,6 +1492,9 @@ mod win_app {
                                 popup_d.set_theme(t);
                                 hover_d.set_theme(t);
                             }
+                            UiCmd::SetAutoCombine(enabled) => {
+                                capsule_d.set_auto_taskbar_combine(enabled);
+                            }
                         }
                     }
                 }
@@ -1534,6 +1569,11 @@ mod win_app {
             }));
         });
 
+        if let Ok(cfg) = shared.config.lock() {
+            if cfg.auto_taskbar_combine {
+                capsule.set_auto_taskbar_combine(true);
+            }
+        }
         let bridge = UiBridge {
             dispatcher: dispatcher.clone(),
             tx,
